@@ -1,0 +1,86 @@
+[
+ {
+  "StopUID": "TPE10188",
+  "StopName": {
+   "Zh_tw": "聯合報",
+   "En": "United Daily News"
+  },
+  "StopPosition": {
+   "PositionLon": 121.562106434251,
+   "PositionLat": 25.0411343471192,
+   "GeoHash": "wsqqqnwg4"
+  },
+  "UpdateTime": "2026-12-24T23:52:17+08:00",
+  "VersionID": 8617
+ },
+ {
+  "StopUID": "TPE10218",
+  "StopName": {
+   "Zh_tw": "聯合報",
+   "En": "United Daily News"
+  },
+  "StopPosition": {
+   "PositionLon": 121.5630899,
+   "PositionLat": 25.04132664,
+   "GeoHash": "wsqqqnxs3"
+  },
+  "UpdateTime": "2026-12-24T23:52:17+08:00",
+  "VersionID": 8617
+ },
+ {
+  "StopUID": "TPE10638",
+  "StopName": {
+   "Zh_tw": "聯合報",
+   "En": "United Daily News"
+  },
+  "StopPosition": {
+   "PositionLon": 121.5630899,
+   "PositionLat": 25.04132664,
+   "GeoHash": "wsqqqnxs3"
+  },
+  "UpdateTime": "2026-12-24T23:52:17+08:00",
+  "VersionID": 8617
+ },
+ {
+  "StopUID": "TPE10684",
+  "StopName": {
+   "Zh_tw": "聯合報",
+   "En": "United Daily News"
+  },
+  "StopPosition": {
+   "PositionLon": 121.562106434251,
+   "PositionLat": 25.0411343471192,
+   "GeoHash": "wsqqqnwg4"
+  },
+  "UpdateTime": "2026-12-24T23:52:17+08:00",
+  "VersionID": 8617
+ },
+ {
+  "StopUID": "TPE10767",
+  "StopName": {
+   "Zh_tw": "捷運市政府站",
+   "En": "MRT Taipei City Hall Sta."
+  },
+  "StopPosition": {
+   "PositionLon": 121.565249,
+   "PositionLat": 25.040991,
+   "GeoHash": "wsqqqq947"
+  },
+  "UpdateTime": "2026-12-24T23:52:17+08:00",
+  "VersionID": 8617
+ },
+ {
+  "StopUID": "TPE10768",
+  "StopName": {
+   "Zh_tw": "捷運市政府站",
+   "En": "MRT Taipei City Hall Sta."
+  },
+  "StopPosition": {
+   "PositionLon": 121.56629,
+   "PositionLat": 25.04124,
+   "GeoHash": "wsqqqq9gg"
+  },
+  "UpdateTime": "2026-12-24T23:52:17+08:00",
+  "VersionID": 8617
+ }
+]

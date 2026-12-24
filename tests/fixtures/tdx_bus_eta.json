@@ -1,0 +1,77 @@
+[
+ {
+  "StopUID": "TPE10188",
+  "StopID": "10188",
+  "StopName": {
+   "Zh_tw": "聯合報",
+   "En": "United Daily News"
+  },
+  "RouteUID": "TPE11411",
+  "RouteID": "11411",
+  "RouteName": {
+   "Zh_tw": "299",
+   "En": "299"
+  },
+  "Direction": 0,
+  "StopStatus": 3,
+  "SrcUpdateTime": "2026-12-25T01:32:10+08:00",
+  "UpdateTime": "2026-12-25T01:32:11+08:00"
+ },
+ {
+  "StopUID": "TPE10188",
+  "StopID": "10188",
+  "StopName": {
+   "Zh_tw": "聯合報",
+   "En": "United Daily News"
+  },
+  "RouteUID": "TPE11411",
+  "RouteID": "11411",
+  "RouteName": {
+   "Zh_tw": "藍5",
+   "En": "BL5"
+  },
+  "Direction": 0,
+  "StopStatus": 0,
+  "SrcUpdateTime": "2026-12-25T01:32:10+08:00",
+  "UpdateTime": "2026-12-25T01:32:11+08:00",
+  "EstimateTime": 540
+ },
+ {
+  "StopUID": "TPE10188",
+  "StopID": "10188",
+  "StopName": {
+   "Zh_tw": "聯合報",
+   "En": "United Daily News"
+  },
+  "RouteUID": "TPE11411",
+  "RouteID": "11411",
+  "RouteName": {
+   "Zh_tw": "212",
+   "En": "212"
+  },
+  "Direction": 0,
+  "StopStatus": 0,
+  "SrcUpdateTime": "2026-12-25T01:32:10+08:00",
+  "UpdateTime": "2026-12-25T01:32:11+08:00",
+  "EstimateTime": 125
+ },
+ {
+  "StopUID": "TPE10188",
+  "StopID": "10188",
+  "StopName": {
+   "Zh_tw": "聯合報",
+   "En": "United Daily News"
+  },
+  "RouteUID": "TPE11411",
+  "RouteID": "11411",
+  "RouteName": {
+   "Zh_tw": "270",
+   "En": "270"
+  },
+  "Direction": 0,
+  "StopStatus": 1,
+  "SrcUpdateTime": "2026-12-25T01:32:10+08:00",
+  "UpdateTime": "2026-12-25T01:32:11+08:00",
+  "EstimateTime": null
+ }
+]
