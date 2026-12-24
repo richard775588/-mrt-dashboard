@@ -123,16 +123,79 @@ def _mrt(rows):
 
 
 def test_month_over_month_same_year():
-    total, delta = transit.month_over_month(_mrt([(2026, 10, 100), (2026, 11, 60), (2026, 11, 60)]))
-    assert total == 120 and delta == pytest.approx(20.0)
+    total, delta, when = transit.month_over_month(_mrt([(2026, 10, 100), (2026, 11, 60), (2026, 11, 60)]))
+    assert total == 120 and delta == pytest.approx(20.0) and when == (2026, 11)
 
 
 def test_month_over_month_across_new_year():
     # latest month is January: it must be compared with December, not "month 0"
-    total, delta = transit.month_over_month(_mrt([(2026, 11, 500), (2026, 12, 200), (2027, 1, 150)]))
-    assert total == 150 and delta == pytest.approx(-25.0)
+    total, delta, when = transit.month_over_month(_mrt([(2026, 11, 500), (2026, 12, 200), (2027, 1, 150)]))
+    assert total == 150 and delta == pytest.approx(-25.0) and when == (2027, 1)
+    assert transit.month_over_month(_mrt([(2026, 12, 200)]))[2] == (2026, 12)
 
 
 def test_month_over_month_without_previous_month():
-    assert transit.month_over_month(_mrt([(2027, 1, 150)])) == (150, None)
-    assert transit.month_over_month(_mrt([])) == (0, None)
+    assert transit.month_over_month(_mrt([(2027, 1, 150)])) == (150, None, (2027, 1))
+    # an empty selection is "no data", not 0 riders
+    assert transit.month_over_month(_mrt([])) == (None, None, None)
+
+
+def test_bus_names_are_cleaned():
+    stops = load_fixture("tdx_bus_stops.json")
+    for s in stops:
+        s["StopName"]["Zh_tw"] = "站\n\n[l](//evil.example)<img src=x>"
+    name = transit.nearest_bus_stop(stops, 25.0408, 121.5648)["name"]
+    assert "\n" not in name and "<" not in name
+    etas = [{"StopStatus": 0, "EstimateTime": 120, "RouteName": {"Zh_tw": "<b>212</b>\n\nx"}},
+            {"StopStatus": 0, "EstimateTime": 10 ** 12, "RouteName": {"Zh_tw": "far"}},
+            {"StopStatus": 0, "EstimateTime": -60, "RouteName": {"Zh_tw": "neg"}}]
+    assert transit.next_buses(etas) == [("b212/b x", 2)]
+
+
+# ── AQI station choice (review M4) ───────────────────────────────────────────
+
+LIVE_STATIONS = ["士林", "中山", "萬華", "古亭", "松山", "大同", "陽明"]
+
+
+@pytest.mark.parametrize("lat, lng, expected", [
+    (25.0339, 121.5645, "松山"),     # Taipei 101: used to get the first row (士林)
+    (25.0143, 121.5343, "古亭"),     # 公館: 古亭 could never be chosen before
+    (25.1700, 121.5400, "陽明"),
+    (25.0938, 121.5258, "士林"),
+])
+def test_nearest_aqi_station_among_live_stations(lat, lng, expected):
+    assert transit.nearest_aqi_station(LIVE_STATIONS, lat, lng) == expected
+
+
+def test_nearest_aqi_station_only_uses_stations_with_data():
+    assert transit.nearest_aqi_station(["士林"], 25.0339, 121.5645) == "士林"
+    assert transit.nearest_aqi_station(["信義", "士林"], 25.0339, 121.5645) == "信義"   # demo set
+    assert transit.nearest_aqi_station(["不存在的站"], 25.0339, 121.5645) is None
+    assert transit.nearest_aqi_station([], 25.0339, 121.5645) is None
+
+
+def test_every_live_taipei_station_has_coordinates():
+    names = [r["sitename"] for r in load_fixture("moenv_aqi.json") if r["county"] == "臺北市"]
+    assert set(names) <= set(transit.AQI_STATION_COORDS)
+    for r in load_fixture("moenv_aqi.json"):
+        if r["county"] == "臺北市":
+            lat, lng = transit.AQI_STATION_COORDS[r["sitename"]]
+            assert transit.haversine(lat, lng, float(r["latitude"]), float(r["longitude"])) < 50
+
+
+# ── Geocoder answers (review M6) ─────────────────────────────────────────────
+
+def test_parse_geocode_good_and_empty():
+    data = [{"lat": "25.0339", "lon": "121.5645", "display_name": "台北101<b>, 信義區, 臺北市"}]
+    assert transit.parse_geocode(data) == (25.0339, 121.5645, "台北101b")
+    assert transit.parse_geocode([]) is None
+    assert transit.parse_geocode([{"lat": "25", "lon": "121", "display_name": None}]) == (25.0, 121.0, "")
+
+
+@pytest.mark.parametrize("data", [
+    [{}], ["x"], [None], [{"lat": "n/a", "lon": "1"}], [{"lat": "25"}], {"error": "x"}, "oops", None,
+    [{"lat": "NaN", "lon": "121"}], [{"lat": "999", "lon": "121"}], [{"lat": "1e999", "lon": "1"}],
+])
+def test_parse_geocode_malformed_raises_value_error(data):
+    with pytest.raises(ValueError):
+        transit.parse_geocode(data)
