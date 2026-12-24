@@ -1,5 +1,19 @@
-data/dashboard.db
+# SQLite database (created automatically) and its WAL side files
+data/*.db
+data/*.db-*
+data/*.sqlite*
+
+# Python
 __pycache__/
 *.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Local settings and secrets: never commit
 .env
+.env.*
+.streamlit/secrets.toml
+.claude/
+
 .DS_Store
