@@ -8,18 +8,24 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-import sqlite3
+import numpy as np
+import requests
 import os
 import sys
-from datetime import datetime, timedelta
-import math
+from contextlib import closing
+from html import escape as esc
 
 # Add parent path for imports
-sys.path.insert(0, os.path.dirname(__file__))
-from etl.pipeline import run_all, get_conn, DB_PATH, STATION_COORDS, MRT_STATIONS
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from etl.pipeline import (
+    run_all, ensure_data, get_conn, get_status, now_taipei, current_weather_index,
+    STATION_COORDS, HTTP_HEADERS,
+)
 from etl.scheduler import start_scheduler
+from etl.transit import haversine, nearest_bus_stop, next_buses, month_over_month
 
-# Start background refresh scheduler (runs once per process)
+# Start background refresh scheduler. Streamlit re-runs this script on every
+# interaction; start_scheduler() is idempotent (one thread per process).
 start_scheduler()
 
 # ── Page config ───────────────────────────────────────────────────────────────
@@ -83,42 +89,97 @@ st.markdown("""
 
 @st.cache_data(ttl=300)  # refresh every 5 minutes
 def load_mrt_monthly():
-    conn = get_conn()
-    df = pd.read_sql("SELECT * FROM mrt_monthly", conn)
-    conn.close()
-    return df
+    with closing(get_conn()) as conn:
+        return pd.read_sql("SELECT * FROM mrt_monthly", conn)
 
 
 @st.cache_data(ttl=300)
 def load_youbike_latest():
-    conn = get_conn()
-    df = pd.read_sql("""
-        SELECT * FROM youbike_snapshot
-        WHERE fetched_at = (SELECT MAX(fetched_at) FROM youbike_snapshot)
-    """, conn)
-    conn.close()
-    return df
+    with closing(get_conn()) as conn:
+        return pd.read_sql("""
+            SELECT * FROM youbike_snapshot
+            WHERE fetched_at = (SELECT MAX(fetched_at) FROM youbike_snapshot)
+        """, conn)
 
 
 @st.cache_data(ttl=300)
 def load_weather_latest():
-    conn = get_conn()
-    df = pd.read_sql("""
-        SELECT * FROM weather_hourly ORDER BY fetched_at DESC LIMIT 48
-    """, conn)
-    conn.close()
-    return df
+    with closing(get_conn()) as conn:
+        return pd.read_sql("""
+            SELECT * FROM weather_hourly ORDER BY fetched_at DESC LIMIT 48
+        """, conn)
 
 
 @st.cache_data(ttl=300)
 def load_aqi_latest():
-    conn = get_conn()
-    df = pd.read_sql("""
-        SELECT * FROM aqi_snapshot
-        WHERE fetched_at = (SELECT MAX(fetched_at) FROM aqi_snapshot)
-    """, conn)
-    conn.close()
-    return df
+    with closing(get_conn()) as conn:
+        return pd.read_sql("""
+            SELECT * FROM aqi_snapshot
+            WHERE fetched_at = (SELECT MAX(fetched_at) FROM aqi_snapshot)
+        """, conn)
+
+
+def _clear_data_caches():
+    load_mrt_monthly.clear()
+    load_youbike_latest.clear()
+    load_weather_latest.clear()
+    load_aqi_latest.clear()
+
+
+# ── On-demand lookups for the trip-advice tab ────────────────────────────────
+# Cached so that Streamlit reruns (every button click) do not hit the public
+# APIs again. Failures raise and are NOT cached; callers handle them.
+
+_HTTP_TIMEOUT = (4, 8)
+
+
+def _http_json(url, params, headers=HTTP_HEADERS):
+    r = requests.get(url, params=params, headers=headers, timeout=_HTTP_TIMEOUT)
+    r.raise_for_status()
+    return r.json()
+
+
+@st.cache_data(ttl=300, show_spinner=False, max_entries=500)
+def fetch_local_weather(lat, lng):
+    """(temperature °C, precipitation mm) right now at a location."""
+    cur = _http_json("https://api.open-meteo.com/v1/forecast", {
+        "latitude": lat, "longitude": lng,
+        "current": "temperature_2m,precipitation,weathercode",
+        "timezone": "Asia/Taipei",
+    })["current"]
+    return float(cur["temperature_2m"]), float(cur["precipitation"])
+
+
+@st.cache_data(ttl=86400, show_spinner=False, max_entries=500)
+def geocode(query):
+    """Nominatim search (its usage policy requires caching results)."""
+    data = _http_json("https://nominatim.openstreetmap.org/search", {
+        "q": query + " 台北", "format": "json", "limit": 1, "countrycodes": "tw",
+    })
+    return data if isinstance(data, list) else []
+
+
+@st.cache_data(ttl=60, show_spinner=False, max_entries=500)
+def lookup_nearby_bus(lat, lng):
+    """Nearest bus stop within 400 m and its next arrivals, or None."""
+    base = "https://tdx.transportdata.tw/api/basic/v2/Bus"
+    # TDX answers key-less requests only for browser user agents (small daily
+    # quota), as the app has always relied on. For real traffic, register a
+    # TDX client id/secret and send a bearer token instead.
+    ua = {"User-Agent": "Mozilla/5.0"}
+    stops = _http_json(f"{base}/Stop/City/Taipei", {
+        "$spatialFilter": f"nearby({lat:.5f}, {lng:.5f}, 400)",
+        "$select": "StopUID,StopName,StopPosition", "$top": 30, "$format": "JSON",
+    }, headers=ua)
+    stop = nearest_bus_stop(stops, lat, lng)
+    if stop is None:
+        return None
+    # stop["uid"] is validated by nearest_bus_stop before use in the filter.
+    etas = _http_json(f"{base}/EstimatedTimeOfArrival/City/Taipei", {
+        "$filter": f"StopUID eq '{stop['uid']}'", "$format": "JSON",
+    }, headers=ua)
+    stop["buses"] = next_buses(etas)
+    return stop
 
 
 # ── Plotly theme ──────────────────────────────────────────────────────────────
@@ -151,16 +212,22 @@ with st.sidebar:
         default=list(COLOR_LINE.keys()),
     )
 
-    _max_year = datetime.now().year
+    _max_year = now_taipei().year
     year_range = st.slider("年份範圍", 2020, _max_year, (2020, _max_year))
 
     st.markdown("---")
 
-    if st.button("🔄 更新所有資料", use_container_width=True):
-        with st.spinner("ETL Pipeline 執行中..."):
-            st.cache_data.clear()
-            run_all()
-        st.success("資料更新完成！")
+    if st.button("🔄 更新所有資料", width="stretch"):
+        try:
+            with st.spinner("ETL Pipeline 執行中..."):
+                _results = run_all()
+            _clear_data_caches()
+            if "error" in _results.values():
+                st.warning("部分資料更新失敗，已保留先前資料。")
+            else:
+                st.success("資料更新完成！")
+        except Exception as _e:
+            st.error(f"資料更新失敗：{type(_e).__name__}")
 
     st.markdown("---")
     st.markdown("""
@@ -175,24 +242,31 @@ with st.sidebar:
 
 
 # ── Ensure data exists ────────────────────────────────────────────────────────
-if not os.path.exists(DB_PATH):
-    with st.spinner("🔄 首次載入，建立資料庫..."):
-        run_all()
-else:
-    conn = get_conn()
-    c = conn.cursor()
-    c.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    tables = [r[0] for r in c.fetchall()]
-    conn.close()
-    if "mrt_monthly" not in tables:
-        with st.spinner("🔄 初始化資料..."):
-            run_all()
+try:
+    with st.spinner("🔄 檢查資料庫..."):
+        if ensure_data():
+            _clear_data_caches()
 
-# Load data
-df_mrt = load_mrt_monthly()
-df_youbike = load_youbike_latest()
-df_weather = load_weather_latest()
-df_aqi = load_aqi_latest()
+    # Load data
+    df_mrt = load_mrt_monthly()
+    df_youbike = load_youbike_latest()
+    df_weather = load_weather_latest()
+    df_aqi = load_aqi_latest()
+except Exception as _e:
+    st.error(f"無法讀取資料庫（{type(_e).__name__}）。請稍後重新整理頁面。")
+    st.stop()
+
+# Tell the user when a source is not showing fresh live data.
+_etl_status = get_status()
+_notes = []
+for _src, _label in {"youbike": "YouBike", "weather": "天氣", "aqi": "AQI"}.items():
+    _mode = _etl_status.get(_src, {}).get("mode")
+    if _mode == "synthetic":
+        _notes.append(f"{_label}：示範資料")
+    elif _mode == "stale":
+        _notes.append(f"{_label}：API 暫時無法連線，顯示上次資料")
+if _notes:
+    st.sidebar.caption("⚠️ " + "；".join(_notes))
 
 # Filter by selected lines and years
 df_mrt_f = df_mrt[
@@ -208,7 +282,7 @@ st.markdown("""
   <div style='font-size:1rem; color:#8b8fa8; margin-top:4px;'>整合捷運客流 · YouBike · 天氣 · 空品的城市脈動儀表板</div>
   <div style='font-size:0.75rem; color:#555870; margin-top:6px;'>最後更新：{}</div>
 </div>
-""".format(datetime.now().strftime('%Y/%m/%d %H:%M')), unsafe_allow_html=True)
+""".format(now_taipei().strftime('%Y/%m/%d %H:%M')), unsafe_allow_html=True)
 
 st.markdown("---")
 
@@ -216,24 +290,22 @@ st.markdown("---")
 k1, k2, k3, k4, k5 = st.columns(5)
 
 # Total passengers last month
-if not df_mrt_f.empty:
-    latest = df_mrt_f[df_mrt_f["year"] == df_mrt_f["year"].max()]
-    latest = latest[latest["month"] == latest["month"].max()]
-    total_pass = latest["passengers"].sum()
-    prev_month = df_mrt_f[df_mrt_f["year"] == df_mrt_f["year"].max()]
-    prev_month = prev_month[prev_month["month"] == (latest["month"].max() - 1)]
-    delta_pass = ((total_pass - prev_month["passengers"].sum()) / max(prev_month["passengers"].sum(), 1)) * 100
+# (previous month is looked up across the year boundary; None = not available)
+total_pass, delta_pass = month_over_month(df_mrt_f)
+if delta_pass is None:
+    _delta_html = "<div class='metric-delta'>— vs 上月</div>"
 else:
-    total_pass, delta_pass = 0, 0
+    _delta_html = (
+        f"<div class='metric-delta {'delta-up' if delta_pass >= 0 else 'delta-down'}'>"
+        f"{'▲' if delta_pass >= 0 else '▼'} {abs(delta_pass):.1f}% vs 上月</div>"
+    )
 
 with k1:
     st.markdown(f"""
     <div class='metric-card'>
       <div class='metric-value'>{total_pass/1e6:.1f}M</div>
       <div class='metric-label'>本月捷運總旅次</div>
-      <div class='metric-delta {"delta-up" if delta_pass >= 0 else "delta-down"}'>
-        {"▲" if delta_pass >= 0 else "▼"} {abs(delta_pass):.1f}% vs 上月
-      </div>
+      {_delta_html}
     </div>
     """, unsafe_allow_html=True)
 
@@ -255,8 +327,10 @@ with k2:
     """, unsafe_allow_html=True)
 
 # Weather
+# The table also holds forecast hours for the rest of today, so pick the
+# latest hour that is not in the future (Taipei time), not simply the last row.
 if not df_weather.empty:
-    latest_w = df_weather.iloc[0]
+    latest_w = df_weather.iloc[current_weather_index(df_weather["fetched_at"])]
     temp = latest_w["temperature"]
     precip = latest_w["precipitation"]
 else:
@@ -323,7 +397,7 @@ with tab0:
 
         col_btn, _ = st.columns([1, 2])
         with col_btn:
-            if st.button("🔍 取得我的位置", use_container_width=True):
+            if st.button("🔍 取得我的位置", width="stretch"):
                 st.session_state["get_loc"] = True
 
         if st.session_state.get("get_loc"):
@@ -338,31 +412,16 @@ with tab0:
                     user_lng = loc.get("longitude")
 
             if user_lat and user_lng:
-                def haversine(lat1, lng1, lat2, lng2):
-                    R = 6371000
-                    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-                    dphi, dlam = math.radians(lat2-lat1), math.radians(lng2-lng1)
-                    a = math.sin(dphi/2)**2 + math.cos(phi1)*math.cos(phi2)*math.sin(dlam/2)**2
-                    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
-
                 # ── 依定位抓即時天氣 ──────────────────────────────────────
-                import requests as _req
+                user_lat, user_lng = float(user_lat), float(user_lng)
                 temp, precip, aqi_val, aqi_status, district = None, None, None, None, "未知"
                 try:
-                    w_url = (
-                        f"https://api.open-meteo.com/v1/forecast"
-                        f"?latitude={user_lat}&longitude={user_lng}"
-                        f"&current=temperature_2m,precipitation,weathercode"
-                        f"&timezone=Asia/Taipei"
-                    )
-                    wr = _req.get(w_url, timeout=8)
-                    if wr.status_code == 200:
-                        wdata = wr.json()["current"]
-                        temp = wdata["temperature_2m"]
-                        precip = wdata["precipitation"]
+                    # Rounded (~100 m) so the 5-minute cache is actually hit.
+                    temp, precip = fetch_local_weather(round(user_lat, 3), round(user_lng, 3))
                 except Exception:
+                    # API down or bad response: fall back to the citywide reading.
                     if not df_weather.empty:
-                        latest_w = df_weather.sort_values("fetched_at").iloc[-1]
+                        latest_w = df_weather.iloc[current_weather_index(df_weather["fetched_at"])]
                         temp = latest_w["temperature"]
                         precip = latest_w["precipitation"]
 
@@ -388,6 +447,9 @@ with tab0:
                 nearest_yb, yb_dist, df_near = None, None, None
                 if not df_youbike.empty:
                     df_near = df_youbike[df_youbike["lat"] != 0].copy()
+                    if df_near.empty:
+                        df_near = None
+                if df_near is not None:
                     df_near["dist"] = df_near.apply(
                         lambda r: haversine(user_lat, user_lng, r["lat"], r["lng"]), axis=1)
                     df_near = df_near.sort_values("dist")
@@ -403,9 +465,9 @@ with tab0:
                     nearest_mrt, mrt_dist = min(mrt_dists, key=lambda x: x[1])
                     mrt_dist = int(mrt_dist)
 
-                rain = precip and precip > 1
-                hot = temp and temp > 33
-                bad_aqi = aqi_val and aqi_val > 100
+                rain = precip is not None and precip > 1
+                hot = temp is not None and temp > 33
+                bad_aqi = aqi_val is not None and aqi_val > 100
                 yb_ok = nearest_yb is not None and int(nearest_yb["available_bikes"]) >= 3
 
                 if rain:
@@ -419,9 +481,10 @@ with tab0:
                 else:
                     suggestion, suggestion_color = "🚇 附近 YouBike 車輛不足，建議搭捷運", "#a78bfa"
 
-                temp_str = f"{temp:.0f}°C" if temp else "N/A"
+                temp_str = f"{temp:.0f}°C" if temp is not None else "N/A"
                 precip_str = f"{precip:.1f} mm" if precip is not None else "N/A"
-                aqi_str = f"{aqi_val} {aqi_status}" if aqi_val else "N/A"
+                aqi_str = f"{aqi_val} {aqi_status}" if aqi_val is not None else "N/A"
+                yb_dist_str = f"{yb_dist} 公尺" if yb_dist is not None else "N/A"
                 yb_avail = int(nearest_yb["available_bikes"]) if nearest_yb is not None else 0
                 yb_name = nearest_yb["station_name"] if nearest_yb is not None else "N/A"
                 mrt_name = nearest_mrt or "N/A"
@@ -436,18 +499,18 @@ with tab0:
                         </div>
                         <div style='display:grid;grid-template-columns:auto 1fr;gap:12px 16px;font-size:0.9rem;align-items:center;'>
                             <div style='color:#8b8fa8;'>📍 所在區域</div>
-                            <div style='color:#e8eaf6;font-weight:600;'>{district}</div>
+                            <div style='color:#e8eaf6;font-weight:600;'>{esc(str(district))}</div>
                             <div style='color:#8b8fa8;'>🌡️ 氣溫 / 降雨</div>
                             <div style='color:#e8eaf6;'>{temp_str} &nbsp;／&nbsp; {precip_str}</div>
                             <div style='color:#8b8fa8;'>🌬️ 空氣品質</div>
-                            <div style='color:#e8eaf6;'>{aqi_str}</div>
+                            <div style='color:#e8eaf6;'>{esc(aqi_str)}</div>
                             <div style='color:#8b8fa8;'>🚲 最近 YouBike</div>
-                            <div style='color:#e8eaf6;'>{yb_name[:16]}<br>
+                            <div style='color:#e8eaf6;'>{esc(yb_name[:16])}<br>
                                 <span style='color:#4ade80;font-weight:700;'>可借 {yb_avail} 輛</span>
-                                &nbsp;·&nbsp; {yb_dist} 公尺
+                                &nbsp;·&nbsp; {yb_dist_str}
                             </div>
                             <div style='color:#8b8fa8;'>🚇 最近捷運站</div>
-                            <div style='color:#e8eaf6;'>{mrt_name} &nbsp;·&nbsp; {mrt_dist} 公尺</div>
+                            <div style='color:#e8eaf6;'>{esc(mrt_name)} &nbsp;·&nbsp; {mrt_dist} 公尺</div>
                         </div>
                     </div>
                     """, unsafe_allow_html=True)
@@ -465,8 +528,8 @@ with tab0:
                             st.markdown(f"""
                             <div style='background:#1a1d2e;border:1px solid #2a2d3e;border-radius:10px;
                                         padding:10px 14px;margin-bottom:6px;'>
-                                <div style='font-weight:600;color:#e8eaf6;font-size:0.88rem;'>{row["station_name"]}</div>
-                                <div style='font-size:0.78rem;color:#8b8fa8;margin-top:2px;'>📏 {d} 公尺 · {row["district"]}</div>
+                                <div style='font-weight:600;color:#e8eaf6;font-size:0.88rem;'>{esc(str(row["station_name"]))}</div>
+                                <div style='font-size:0.78rem;color:#8b8fa8;margin-top:2px;'>📏 {d} 公尺 · {esc(str(row["district"]))}</div>
                                 <div style='margin-top:6px;display:flex;gap:14px;'>
                                     <span style='color:{c};font-weight:700;'>🚲 可借 {avail}</span>
                                     <span style='color:#7c9ef5;'>🅿️ 可還 {slots}</span>
@@ -482,18 +545,16 @@ with tab0:
                 dest_input = st.text_input("輸入目的地（例如：台北101、台大、信義區）", key="dest_input")
 
                 if dest_input:
+                    geo_failed = False
                     with st.spinner("查詢目的地座標中…"):
                         try:
-                            geo_r = _req.get(
-                                "https://nominatim.openstreetmap.org/search",
-                                params={"q": dest_input + " 台北", "format": "json", "limit": 1, "countrycodes": "tw"},
-                                headers={"User-Agent": "TaipeiPulse/1.0"}, timeout=8
-                            )
-                            geo_data = geo_r.json()
+                            geo_data = geocode(dest_input.strip()[:100])
                         except Exception:
-                            geo_data = []
+                            geo_data, geo_failed = [], True
 
-                    if geo_data:
+                    if geo_failed:
+                        st.warning("目的地查詢服務暫時無法連線，請稍後再試")
+                    elif geo_data:
                         dest_lat = float(geo_data[0]["lat"])
                         dest_lng = float(geo_data[0]["lon"])
                         dest_name = geo_data[0].get("display_name", dest_input).split(",")[0]
@@ -538,7 +599,7 @@ with tab0:
                         valid = [(n, t, c, ok) for n, t, c, ok in modes if ok and t is not None]
                         best = min(valid, key=lambda x: x[1])[0] if valid else None
 
-                        st.markdown(f"<div style='color:#8b8fa8;font-size:0.85rem;margin-bottom:12px;'>📍 {dest_name} · 直線距離 {total_dist/1000:.1f} km</div>", unsafe_allow_html=True)
+                        st.markdown(f"<div style='color:#8b8fa8;font-size:0.85rem;margin-bottom:12px;'>📍 {esc(dest_name)} · 直線距離 {total_dist/1000:.1f} km</div>", unsafe_allow_html=True)
 
                         # 三個交通方式按鈕
                         btn_modes = [m for m in modes if m[0] != "🚶 步行"]
@@ -549,19 +610,21 @@ with tab0:
                             with bcols[i]:
                                 if st.button(
                                     f"{name.split()[0]} {name.split()[1]}  {time_str}{badge}",
-                                    key=f"mode_{name}", use_container_width=True,
+                                    key=f"mode_{name}", width="stretch",
                                     disabled=not ok
                                 ):
                                     st.session_state["commute_mode"] = name
                                     st.rerun()
 
-                        # 搭乘指引
+                        # 搭乘指引（忽略已不適用的舊選擇，例如 YouBike 已無車可借）
                         sel_mode = st.session_state.get("commute_mode")
+                        if sel_mode not in [m[0] for m in btn_modes if m[3] and m[1] is not None]:
+                            sel_mode = None
                         if sel_mode:
                             st.markdown("<div style='height:12px'></div>", unsafe_allow_html=True)
                             yb_station_name = nearest_yb["station_name"] if nearest_yb is not None else "附近站點"
                             yb_walk_min = int((yb_dist or 0) / 83)
-                            yb_ride_min = int((yb_total or 0) - yb_walk_min)
+                            yb_ride_min = max(0, int((yb_total or 0) - yb_walk_min))
                             mrt_walk_min = int((mrt_dist or 0) / 83)
                             dest_mrt_name = min(STATION_COORDS.items(), key=lambda x: haversine(dest_lat, dest_lng, x[1][0], x[1][1]))[0]
                             dest_mrt_walk = int(haversine(dest_lat, dest_lng, STATION_COORDS[dest_mrt_name][0], STATION_COORDS[dest_mrt_name][1]) / 83)
@@ -577,34 +640,21 @@ with tab0:
                             elif sel_mode == "🚇 捷運":
                                 steps = [
                                     ("🚶 步行前往捷運站", f"走約 {mrt_walk_min} 分鐘 → {nearest_mrt} 站", "#8b8fa8"),
-                                    ("🚇 搭乘捷運", f"搭至 {dest_mrt_name} 站（約 {int(mrt_total - mrt_walk_min - dest_mrt_walk)} 分鐘）", "#7c9ef5"),
+                                    ("🚇 搭乘捷運", f"搭至 {dest_mrt_name} 站（約 {max(1, int(mrt_total - mrt_walk_min - dest_mrt_walk))} 分鐘）", "#7c9ef5"),
                                     ("🚶 步行至目的地", f"出站後步行約 {dest_mrt_walk} 分鐘 → {dest_name[:15]}", "#8b8fa8"),
                                 ]
                                 total_c, note = "#7c9ef5", ""
                             else:  # 公車
                                 try:
-                                    nb_r = _req.get(
-                                        f"https://tdx.transportdata.tw/api/basic/v2/Bus/RealTimeNearStop/City/Taipei"
-                                        f"?Lat={user_lat}&Lon={user_lng}&Distance=400&format=JSON",
-                                        headers={"User-Agent": "Mozilla/5.0"}, timeout=6
-                                    )
-                                    nb_buses = nb_r.json() if nb_r.status_code == 200 else []
-                                    active_nb = [b for b in nb_buses if b.get("DutyStatus") == 1]
-                                    from collections import Counter as _Counter
-                                    stop_c = _Counter((b["StopUID"], b["StopName"]["Zh_tw"]) for b in active_nb)
-                                    top_stop_uid, top_stop_name = stop_c.most_common(1)[0][0] if stop_c else ("", "附近站牌")
-                                    eta_r2 = _req.get(
-                                        f"https://tdx.transportdata.tw/api/basic/v2/Bus/EstimatedTimeOfArrival/City/Taipei"
-                                        f"?format=JSON&$filter=StopUID eq '{top_stop_uid}'",
-                                        headers={"User-Agent": "Mozilla/5.0"}, timeout=6
-                                    )
-                                    eta2 = eta_r2.json() if eta_r2.status_code == 200 else []
-                                    valid_bus = sorted(
-                                        [e for e in eta2 if e.get("StopStatus") == 0 and e.get("EstimateTime") is not None],
-                                        key=lambda x: x["EstimateTime"]
-                                    )[:3]
-                                    bus_lines = "、".join(e["RouteName"]["Zh_tw"] for e in valid_bus) or "多條路線"
-                                    next_bus = f"{valid_bus[0]['EstimateTime']//60} 分鐘後到站" if valid_bus else "請現場確認"
+                                    # Nearest stop within 400 m, then its arrivals.
+                                    bus_stop = lookup_nearby_bus(round(user_lat, 4), round(user_lng, 4))
+                                    if bus_stop is None:
+                                        raise LookupError("no bus stop nearby")
+                                    top_stop_name = bus_stop["name"]
+                                    bus_walk_min = max(1, int(bus_stop["distance_m"] / 83))
+                                    valid_bus = bus_stop["buses"]
+                                    bus_lines = "、".join(name for name, _ in valid_bus) or "多條路線"
+                                    next_bus = f"{valid_bus[0][1]} 分鐘後到站" if valid_bus else "請現場確認"
                                     steps = [
                                         ("🚶 步行前往站牌", f"走約 {bus_walk_min} 分鐘 → {top_stop_name}", "#8b8fa8"),
                                         ("🚌 搭乘公車", f"可搭：{bus_lines}｜最近班次 {next_bus}", "#fbbf24"),
@@ -623,8 +673,8 @@ with tab0:
                                 st.markdown(f"""
                                 <div style='background:#1a1d2e;border-left:3px solid {sc};border-radius:0 10px 10px 0;
                                             padding:12px 16px;margin-bottom:8px;'>
-                                    <div style='font-weight:600;color:#e8eaf6;'>{step_title}</div>
-                                    <div style='font-size:0.85rem;color:#8b8fa8;margin-top:4px;'>{step_desc}</div>
+                                    <div style='font-weight:600;color:#e8eaf6;'>{esc(step_title)}</div>
+                                    <div style='font-size:0.85rem;color:#8b8fa8;margin-top:4px;'>{esc(str(step_desc))}</div>
                                 </div>
                                 """, unsafe_allow_html=True)
                             total_label = fmt({sel_mode: {"🚲 YouBike": yb_total, "🚇 捷運": mrt_total, "🚌 公車": bus_total}[sel_mode]}[sel_mode])
@@ -681,7 +731,7 @@ with tab0:
                             margin=dict(l=0, r=0, t=0, b=0),
                             legend=dict(font=dict(color="#c5cae9"), bgcolor="rgba(26,29,46,0.8)"),
                         )
-                        st.plotly_chart(fig_route, use_container_width=True)
+                        st.plotly_chart(fig_route, width="stretch")
 
                     else:
                         st.warning("找不到目的地，請換個關鍵字試試")
@@ -733,7 +783,7 @@ with tab1:
 
         fig_trend.update_layout(**PLOTLY_LAYOUT, height=360,
                                 title=dict(text="捷運各路線月旅次（百萬）", font=dict(size=14)))
-        st.plotly_chart(fig_trend, use_container_width=True)
+        st.plotly_chart(fig_trend, width="stretch")
 
     col_a, col_b = st.columns(2)
 
@@ -758,7 +808,7 @@ with tab1:
             fig_bar.update_layout(**PLOTLY_LAYOUT, height=480,
                                   title=dict(text="旅次前20站（千人次）", font=dict(size=13)),
                                   xaxis_title="旅次（千）")
-            st.plotly_chart(fig_bar, use_container_width=True)
+            st.plotly_chart(fig_bar, width="stretch")
 
     with col_b:
         st.markdown("<div class='section-header'>各路線旅次佔比</div>", unsafe_allow_html=True)
@@ -775,7 +825,7 @@ with tab1:
             fig_pie.update_layout(**PLOTLY_LAYOUT, height=280,
                                   title=dict(text="各路線總旅次佔比", font=dict(size=13)),
                                   showlegend=False)
-            st.plotly_chart(fig_pie, use_container_width=True)
+            st.plotly_chart(fig_pie, width="stretch")
 
         st.markdown("<div class='section-header'>年度旅次比較</div>", unsafe_allow_html=True)
         if not df_mrt_f.empty:
@@ -791,7 +841,7 @@ with tab1:
             ))
             fig_yr.update_layout(**PLOTLY_LAYOUT, height=200,
                                  title=dict(text="年度總旅次（百萬）", font=dict(size=13)))
-            st.plotly_chart(fig_yr, use_container_width=True)
+            st.plotly_chart(fig_yr, width="stretch")
 
     # Heatmap
     st.markdown("<div class='section-header'>月份熱力圖：旅次分布</div>", unsafe_allow_html=True)
@@ -811,7 +861,7 @@ with tab1:
         ))
         fig_heat.update_layout(**PLOTLY_LAYOUT, height=220,
                                title=dict(text="年月旅次熱力圖（COVID影響清晰可見）", font=dict(size=13)))
-        st.plotly_chart(fig_heat, use_container_width=True)
+        st.plotly_chart(fig_heat, width="stretch")
 
 
 
@@ -868,7 +918,7 @@ with tab2:
                     bgcolor="rgba(26,29,46,0.8)",
                 )
             )
-            st.plotly_chart(fig_map, use_container_width=True)
+            st.plotly_chart(fig_map, width="stretch")
 
 
     with col_info:
@@ -900,7 +950,7 @@ with tab2:
                 showlegend=True,
                 legend=dict(orientation="h", y=1.1, x=0, font=dict(color="#8b8fa8"))
             )
-            st.plotly_chart(fig_dist, use_container_width=True)
+            st.plotly_chart(fig_dist, width="stretch")
 
 
 
@@ -933,18 +983,18 @@ with tab3:
                                       title=dict(text="近期台北氣溫與降雨", font=dict(size=13)))
             fig_weather.update_yaxes(title_text="°C", secondary_y=False, gridcolor="#2a2d3e")
             fig_weather.update_yaxes(title_text="mm", secondary_y=True, gridcolor="#2a2d3e")
-            st.plotly_chart(fig_weather, use_container_width=True)
+            st.plotly_chart(fig_weather, width="stretch")
 
         with col_w2:
             # Scatter: weather effect simulation
-            import numpy as np
-            np.random.seed(42)
+            # (local generator: does not reseed NumPy's global RNG on every rerun)
+            rng = np.random.default_rng(42)
             n = 200
-            temps = np.random.uniform(15, 35, n)
-            precip = np.random.exponential(2, n)
+            temps = rng.uniform(15, 35, n)
+            precip = rng.exponential(2, n)
             # Higher temp + less rain = more passengers
             base = 1_500_000
-            passengers = base * (1 - 0.008*(temps - 22)**2) * (1 - 0.03*np.minimum(precip, 15)) + np.random.normal(0, 50000, n)
+            passengers = base * (1 - 0.008*(temps - 22)**2) * (1 - 0.03*np.minimum(precip, 15)) + rng.normal(0, 50000, n)
             passengers = np.maximum(passengers, 800000)
 
             df_scatter = pd.DataFrame({
@@ -963,7 +1013,7 @@ with tab3:
             )
             fig_scatter.update_layout(**PLOTLY_LAYOUT)
             fig_scatter.update_traces(marker=dict(size=5, opacity=0.6))
-            st.plotly_chart(fig_scatter, use_container_width=True)
+            st.plotly_chart(fig_scatter, width="stretch")
 
         # Monthly seasonal pattern
         st.markdown("<div class='section-header'>捷運季節性模式（月份）</div>", unsafe_allow_html=True)
@@ -982,14 +1032,16 @@ with tab3:
             ),
             hovertemplate="%{x}<br>平均 %{y:.2f}M 旅次<extra></extra>",
         ))
-        fig_seasonal.add_annotation(
-            x="2月", y=seasonal[seasonal["month"]==2]["passengers"].values[0]/1e6 + 0.05,
-            text="農曆新年\n旅次下降", showarrow=True, arrowhead=2,
-            font=dict(color="#f87171", size=11), arrowcolor="#f87171",
-        )
+        _feb = seasonal[seasonal["month"] == 2]["passengers"]
+        if not _feb.empty:  # the selected year range may not include a February
+            fig_seasonal.add_annotation(
+                x="2月", y=_feb.values[0]/1e6 + 0.05,
+                text="農曆新年\n旅次下降", showarrow=True, arrowhead=2,
+                font=dict(color="#f87171", size=11), arrowcolor="#f87171",
+            )
         fig_seasonal.update_layout(**PLOTLY_LAYOUT, height=300,
                                    title=dict(text="月份平均旅次（百萬）", font=dict(size=13)))
-        st.plotly_chart(fig_seasonal, use_container_width=True)
+        st.plotly_chart(fig_seasonal, width="stretch")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1030,7 +1082,7 @@ with tab4:
             fig_aqi_bar.update_layout(**PLOTLY_LAYOUT, height=420,
                                       title=dict(text="各測站 AQI 即時值", font=dict(size=13)),
                                       xaxis_title="AQI 值")
-            st.plotly_chart(fig_aqi_bar, use_container_width=True)
+            st.plotly_chart(fig_aqi_bar, width="stretch")
 
         with col_aqi2:
             st.markdown("<div class='section-header'>PM2.5 vs PM10</div>", unsafe_allow_html=True)
@@ -1054,7 +1106,7 @@ with tab4:
                                  title=dict(text="PM2.5 vs PM10（圓圈大小=AQI）", font=dict(size=13)),
                                  xaxis_title="PM2.5 (μg/m³)",
                                  yaxis_title="PM10 (μg/m³)")
-            st.plotly_chart(fig_pm, use_container_width=True)
+            st.plotly_chart(fig_pm, width="stretch")
 
             # AQI summary
             st.markdown("<div class='section-header'>AQI 分級統計</div>", unsafe_allow_html=True)
@@ -1103,7 +1155,7 @@ with tab5:
             fig_growth.update_layout(**PLOTLY_LAYOUT, height=300,
                                      title=dict(text="年增率 % (YoY)", font=dict(size=13)),
                                      showlegend=False, yaxis_title="年增率 (%)")
-            st.plotly_chart(fig_growth, use_container_width=True)
+            st.plotly_chart(fig_growth, width="stretch")
 
         with col_t2:
             # Stacked area by line
@@ -1118,7 +1170,7 @@ with tab5:
                 ))
             fig_area.update_layout(**PLOTLY_LAYOUT, height=300,
                                    title=dict(text="各路線旅次堆疊圖（百萬）", font=dict(size=13)))
-            st.plotly_chart(fig_area, use_container_width=True)
+            st.plotly_chart(fig_area, width="stretch")
 
         # MRT vs YouBike comparison
         st.markdown("<div class='section-header'>捷運 × YouBike 跨運具分析</div>", unsafe_allow_html=True)
@@ -1162,7 +1214,7 @@ with tab5:
                     )
                     fig_cross.update_traces(textposition="top center", textfont=dict(size=10))
                     fig_cross.update_layout(**PLOTLY_LAYOUT)
-                    st.plotly_chart(fig_cross, use_container_width=True)
+                    st.plotly_chart(fig_cross, width="stretch")
                 else:
                     st.info("需要更多站點匹配資料")
 
@@ -1193,7 +1245,7 @@ with tab5:
                             tickfont=dict(color="#8b8fa8")
                         )
                     )
-                    st.plotly_chart(fig_tree, use_container_width=True)
+                    st.plotly_chart(fig_tree, width="stretch")
 
     # Footer
     st.markdown("---")
