@@ -13,6 +13,8 @@ snapshot is kept, and synthetic demo data is only written when a table is
 still empty.
 """
 
+import json
+import math
 import os
 import random
 import sqlite3
@@ -23,17 +25,37 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
+try:
+    from etl.text import clean_text
+except ImportError:  # run directly as ``python etl/pipeline.py``
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from etl.text import clean_text
+
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'data', 'dashboard.db')
 
 # Taiwan has no daylight saving time, so a fixed offset is exact and avoids
 # depending on the host's time zone (Streamlit Cloud runs in UTC).
 TAIPEI_TZ = timezone(timedelta(hours=8), "Asia/Taipei")
 
-HTTP_TIMEOUT = (5, 15)  # (connect, read) seconds
+HTTP_TIMEOUT = (5, 15)  # (connect, per-read) seconds
+HTTP_TOTAL_TIMEOUT = 25  # seconds for a whole request, however slowly it drips
+HTTP_MAX_BYTES = 20_000_000
 HTTP_HEADERS = {"User-Agent": "TaipeiPulse/1.0"}
 
 # Snapshot tables get a new batch every 5 minutes; only the latest is shown.
 SNAPSHOT_RETENTION_HOURS = 24
+
+# Page loads refresh the live sources when the last attempt is older than this
+# (the scheduler normally keeps it under 5 minutes; this covers a restart).
+REFRESH_MAX_AGE = timedelta(minutes=10)
+# Live data whose last successful fetch is older than this is no longer "now".
+STALE_AFTER = timedelta(minutes=15)
+# A manual refresh is skipped when the pipeline finished this recently (seconds).
+MIN_RUN_INTERVAL = 60
+# A batch much smaller than the last good one is a broken feed, not news.
+MIN_BATCH_RATIO = 0.5
+LIVE_SOURCES = ("youbike", "weather", "aqi")
 
 YOUBIKE_URL = "https://tcgbusfs.blob.core.windows.net/dotapp/youbike/v2/youbike_immediate.json"
 WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
@@ -48,6 +70,8 @@ AQI_API_KEY_ENV = "MOENV_API_KEY"
 AQI_COUNTY = "臺北市"
 
 _TABLES = ("mrt_monthly", "youbike_snapshot", "weather_hourly", "aqi_snapshot")
+_LIVE_TABLES = ("youbike_snapshot", "weather_hourly", "aqi_snapshot")
+_last_run = {"finished": None, "results": None}
 _RUN_LOCK = threading.RLock()  # re-entrant: ensure_data() calls run_all()
 
 
@@ -58,6 +82,13 @@ def now_taipei():
 
 def _stamp(dt=None):
     return (dt or now_taipei()).isoformat(timespec="seconds")
+
+
+def _parse_stamp(text):
+    try:
+        return datetime.fromisoformat(str(text))
+    except (TypeError, ValueError):
+        return None
 
 
 # ── Database setup ────────────────────────────────────────────────────────────
@@ -87,6 +118,9 @@ def db():
         raise
     finally:
         conn.close()
+
+
+_STATUS_COLUMNS = ("source", "mode", "updated_at", "detail", "last_success", "row_count")
 
 
 def init_db():
@@ -133,12 +167,35 @@ def init_db():
         )''')
 
         # One row per data source: where the data on screen came from.
+        #   mode          live / stale / synthetic (see _set_status)
+        #   updated_at    last attempt, successful or not
+        #   last_success  last time real data was stored (NULL for generated data)
+        #   row_count     size of that last real batch
+        had_status = c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='etl_status'").fetchone()
         c.execute('''CREATE TABLE IF NOT EXISTS etl_status (
             source TEXT PRIMARY KEY,
             mode TEXT,
             updated_at TEXT,
-            detail TEXT
+            detail TEXT,
+            last_success TEXT,
+            row_count INTEGER
         )''')
+        if not had_status:
+            # A database written before origins were recorded (the code on
+            # `main` mixed generated rows into these tables, and its AQI was
+            # always generated).  The origin of such rows is unknown, so they
+            # must not be shown as real: drop them.  They are short-lived
+            # snapshots and are fetched again right away.
+            for table in _LIVE_TABLES:
+                c.execute(f"DELETE FROM {table}")
+        else:
+            cols = {r[1] for r in c.execute("PRAGMA table_info(etl_status)")}
+            if "last_success" not in cols:
+                c.execute("ALTER TABLE etl_status ADD COLUMN last_success TEXT")
+                c.execute("UPDATE etl_status SET last_success = updated_at WHERE mode = 'live'")
+            if "row_count" not in cols:
+                c.execute("ALTER TABLE etl_status ADD COLUMN row_count INTEGER")
 
         c.execute("CREATE INDEX IF NOT EXISTS idx_youbike_fetched ON youbike_snapshot(fetched_at)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_aqi_fetched ON aqi_snapshot(fetched_at)")
@@ -152,23 +209,65 @@ def _table_count(conn, table):
     return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
 
-def _set_status(conn, source, mode, detail=""):
-    """mode is 'live' (fresh API data), 'stale' (API failed, last good data
-    kept) or 'synthetic' (demo data)."""
+def _status_row(conn, source):
+    row = conn.execute(
+        "SELECT source, mode, updated_at, detail, last_success, row_count "
+        "FROM etl_status WHERE source = ?", (source,)).fetchone()
+    return dict(zip(_STATUS_COLUMNS, row)) if row else None
+
+
+def _set_status(conn, source, mode, detail="", row_count=None):
+    """Record the outcome of a fetch attempt.
+
+    live       real data was stored just now (sets last_success / row_count)
+    stale      the API failed; rows from the last success are still shown
+    synthetic  the rows are generated demo data (no last_success)
+    """
+    now = _stamp()
+    if mode == "live":
+        last_success = now
+    elif mode == "stale":
+        prev = _status_row(conn, source) or {}
+        last_success, row_count = prev.get("last_success"), prev.get("row_count")
+    else:
+        last_success, row_count = None, None
     conn.execute(
-        "INSERT OR REPLACE INTO etl_status (source, mode, updated_at, detail) VALUES (?,?,?,?)",
-        (source, mode, _stamp(), str(detail)[:300]),
+        "INSERT OR REPLACE INTO etl_status "
+        "(source, mode, updated_at, detail, last_success, row_count) VALUES (?,?,?,?,?,?)",
+        (source, mode, now, str(detail)[:300], last_success, row_count),
     )
 
 
+def read_status(conn):
+    rows = conn.execute(
+        "SELECT source, mode, updated_at, detail, last_success, row_count FROM etl_status").fetchall()
+    return {r[0]: dict(zip(_STATUS_COLUMNS[1:], r[1:])) for r in rows}
+
+
 def get_status():
-    """Return {source: {"mode", "updated_at", "detail"}}; empty if unavailable."""
+    """Return {source: {mode, updated_at, detail, last_success, row_count}}."""
     try:
         with db() as conn:
-            rows = conn.execute("SELECT source, mode, updated_at, detail FROM etl_status").fetchall()
+            return read_status(conn)
     except sqlite3.Error:
         return {}
-    return {s: {"mode": m, "updated_at": u, "detail": d} for s, m, u, d in rows}
+
+
+def source_state(status_row, now=None):
+    """What the page may claim about a source: {"kind", "as_of"}.
+
+    kind is "live" (real and current), "stale" (real, but the last successful
+    fetch is older than STALE_AFTER or the last attempt failed) or
+    "generated".  Anything that is not positively known to be real data,
+    including a missing status row, counts as generated.
+    """
+    if not status_row or status_row.get("mode") not in ("live", "stale"):
+        return {"kind": "generated", "as_of": None}
+    as_of = _parse_stamp(status_row.get("last_success"))
+    if as_of is None:
+        return {"kind": "generated", "as_of": None}
+    fresh = status_row["mode"] == "live" and (now or now_taipei()) - as_of <= STALE_AFTER
+    return {"kind": "live" if fresh else "stale", "as_of": as_of}
 
 
 def _prune_snapshots(conn, table, now=None):
@@ -178,33 +277,86 @@ def _prune_snapshots(conn, table, now=None):
     conn.execute(f"DELETE FROM {table} WHERE fetched_at < ?", (cutoff,))
 
 
-def _to_float(value, default=None):
+def _to_float(value, default=None, lo=None, hi=None):
+    """float(value), or ``default`` if it is missing, not a finite number
+    (NaN, Infinity) or outside [lo, hi]."""
     try:
-        if value is None or value == "":
+        if value is None or value == "" or isinstance(value, bool):
             return default
         result = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
-    return default if result != result else result  # NaN
+    if not math.isfinite(result):
+        return default
+    if (lo is not None and result < lo) or (hi is not None and result > hi):
+        return default
+    return result
 
 
-def _to_int(value, default=None):
-    f = _to_float(value)
+def _to_int(value, default=None, lo=None, hi=None):
+    f = _to_float(value, lo=lo, hi=hi)
     return default if f is None else int(f)
 
 
+def _read_body(response, deadline):
+    """Read a streamed response, enforcing a deadline for the whole body.
+
+    ``timeout=`` in requests only limits each single read, so a server that
+    sends a byte every few seconds is never timed out by it.
+    """
+    read1 = getattr(response.raw, "read1", None)
+
+    def chunks():
+        if read1 is None:  # old urllib3: small blocking reads
+            yield from response.iter_content(1024)
+            return
+        while True:
+            try:
+                chunk = read1(65536, decode_content=True)
+            except TypeError:  # a plain file object
+                chunk = read1(65536)
+            if not chunk:
+                return
+            yield chunk
+
+    body = bytearray()
+    for chunk in chunks():
+        body += chunk
+        if len(body) > HTTP_MAX_BYTES:
+            raise ValueError("response too large")
+        if time.monotonic() > deadline:
+            raise requests.Timeout(f"no complete response within {HTTP_TOTAL_TIMEOUT} s")
+    return bytes(body)
+
+
+def get_json(url, params=None, headers=None, timeout=None, total_timeout=None):
+    """GET a JSON document with connect, per-read and total time limits."""
+    deadline = time.monotonic() + (total_timeout or HTTP_TOTAL_TIMEOUT)
+    r = requests.get(url, params=params, headers=headers or HTTP_HEADERS,
+                     timeout=timeout or HTTP_TIMEOUT, stream=True)
+    try:
+        r.raise_for_status()
+        text = _read_body(r, deadline).decode("utf-8-sig", errors="replace")
+        try:
+            return json.loads(text)
+        except ValueError:
+            # e.g. a plain-text "daily quota exceeded" notice with status 200
+            raise ValueError(f"response is not JSON: {clean_text(text, 80)!r}") from None
+    finally:
+        r.close()
+
+
 def _get_json(url, params=None):
-    r = requests.get(url, params=params, headers=HTTP_HEADERS, timeout=HTTP_TIMEOUT)
-    r.raise_for_status()
-    return r.json()
+    return get_json(url, params=params)
 
 
 def _safe_error(exc):
     """Error text for logs/status that can never contain the API key."""
     text = f"{type(exc).__name__}: {exc}"
-    key = os.environ.get(AQI_API_KEY_ENV)
-    if key:
-        text = text.replace(key, "***")
+    raw = os.environ.get(AQI_API_KEY_ENV) or ""
+    for key in {raw, raw.strip()}:
+        if key:
+            text = text.replace(key, "***")
     return text
 
 
@@ -321,11 +473,21 @@ _YOUBIKE_INSERT = """INSERT INTO youbike_snapshot
     VALUES (?,?,?,?,?,?,?,?,?)"""
 
 
+def _first(record, *keys):
+    for key in keys:
+        if key in record:
+            return record[key]
+    return None
+
+
 def parse_youbike(payload, fetched_at):
     """Turn the YouBike 2.0 feed into youbike_snapshot rows.
 
-    Malformed records and stations that are out of service (``act`` == "0")
-    are skipped instead of failing the whole batch.
+    A record is skipped (never guessed) when it is out of service
+    (``act`` == "0"), has no id, has coordinates outside Taiwan, or when any
+    of its three counts is missing or not a sane number.  A renamed count
+    field therefore yields no rows and the fetch fails, instead of storing
+    every station with 0 bikes.
     """
     if isinstance(payload, dict):
         payload = payload.get("data") or payload.get("retVal") or []
@@ -340,17 +502,18 @@ def parse_youbike(payload, fetched_at):
             continue
         if str(s.get("act", "1")) == "0":
             continue
-        lat = _to_float(s.get("latitude", s.get("lat")))
-        lng = _to_float(s.get("longitude", s.get("lng")))
-        if not s.get("sno") or lat is None or lng is None or (lat == 0 and lng == 0):
+        sno = clean_text(s.get("sno"), 40)
+        lat = _to_float(_first(s, "latitude", "lat"), lo=20.0, hi=27.0)
+        lng = _to_float(_first(s, "longitude", "lng"), lo=118.0, hi=123.0)
+        total = _to_int(_first(s, "Quantity", "total", "tot"), lo=0, hi=10000)
+        avail = _to_int(_first(s, "available_rent_bikes", "sbi"), lo=0, hi=10000)
+        slots = _to_int(_first(s, "available_return_bikes", "bemp"), lo=0, hi=10000)
+        if not sno or None in (lat, lng, total, avail, slots):
             continue
-        total = _to_int(s.get("Quantity", s.get("total", s.get("tot"))), 0)
-        avail = _to_int(s.get("available_rent_bikes", s.get("sbi")), 0)
-        slots = _to_int(s.get("available_return_bikes", s.get("bemp")), 0)
         rows.append((
-            str(s["sno"]), str(s.get("sna") or "").replace("YouBike2.0_", ""),
-            str(s.get("sarea") or ""), lat, lng,
-            max(total, 0), max(avail, 0), max(slots, 0),
+            sno, clean_text(str(s.get("sna") or "").replace("YouBike2.0_", "")),
+            clean_text(s.get("sarea"), 20), lat, lng,
+            total, avail, slots,
             fetched_at,
         ))
     if not rows:
@@ -358,37 +521,69 @@ def parse_youbike(payload, fetched_at):
     return rows
 
 
+def _check_batch_size(conn, source, n_rows, now=None):
+    """Refuse a batch far smaller than the last real one (truncated feed).
+
+    Gives up after a day so a real, lasting change in the feed is accepted.
+    """
+    prev = _status_row(conn, source)
+    if not prev or prev["mode"] not in ("live", "stale") or not prev["row_count"]:
+        return
+    last = _parse_stamp(prev["last_success"])
+    if last is None or (now or now_taipei()) - last > timedelta(hours=24):
+        return
+    if n_rows < prev["row_count"] * MIN_BATCH_RATIO:
+        raise ValueError(
+            f"batch of {n_rows} rows is under {int(MIN_BATCH_RATIO * 100)}% of the "
+            f"previous {prev['row_count']}; treated as a broken feed")
+
+
+def _store_snapshot(source, table, insert_sql, rows, fetched_at, unit):
+    """Store one real batch for a snapshot table, or raise to keep the old one."""
+    with db() as conn:
+        _check_batch_size(conn, source, len(rows))
+        prev = _status_row(conn, source)
+        if not prev or prev["mode"] not in ("live", "stale"):
+            # Whatever is in the table is generated or of unknown origin.
+            conn.execute(f"DELETE FROM {table}")
+        # Another process may have stored a batch in this very second.
+        conn.execute(f"DELETE FROM {table} WHERE fetched_at = ?", (fetched_at,))
+        conn.executemany(insert_sql, rows)
+        _prune_snapshots(conn, table)
+        _set_status(conn, source, "live", f"{len(rows)} {unit}", row_count=len(rows))
+
+
 def fetch_youbike():
     """Fetch YouBike 2.0 real-time data from Taipei open data."""
     fetched_at = _stamp()
     try:
         rows = parse_youbike(_get_json(YOUBIKE_URL), fetched_at)
+        _store_snapshot("youbike", "youbike_snapshot", _YOUBIKE_INSERT, rows, fetched_at, "stations")
     except Exception as e:
         return _fallback("youbike", "youbike_snapshot", e,
                          lambda: synthetic_youbike_rows(fetched_at), _YOUBIKE_INSERT)
-
-    with db() as conn:
-        conn.executemany(_YOUBIKE_INSERT, rows)
-        _prune_snapshots(conn, "youbike_snapshot")
-        _set_status(conn, "youbike", "live", f"{len(rows)} stations")
     print(f"[YouBike] Inserted {len(rows)} stations.")
     return "live"
 
 
 def _fallback(source, table, exc, make_rows, insert_sql):
-    """An API failed: keep the last good data, or seed demo data if none."""
+    """An API failed: keep the last real data, or seed demo data if none.
+
+    Rows are only ever called "stale" (= real, from an earlier fetch) when the
+    status table says they came from a successful fetch.  Rows with no
+    recorded origin are labelled as generated.
+    """
     msg = _safe_error(exc)
     with db() as conn:
-        if _table_count(conn, table) > 0:
-            current = conn.execute(
-                "SELECT mode FROM etl_status WHERE source = ?", (source,)).fetchone()
-            # Do not relabel demo data as stale real data.
-            mode = "synthetic" if current and current[0] == "synthetic" else "stale"
-            _set_status(conn, source, mode, msg)
+        current = _status_row(conn, source)
+        known_real = bool(current and current["mode"] in ("live", "stale") and current["last_success"])
+        if _table_count(conn, table) > 0 and known_real:
+            mode = "stale"
         else:
-            conn.executemany(insert_sql, make_rows())
-            _set_status(conn, source, "synthetic", msg)
+            if _table_count(conn, table) == 0:
+                conn.executemany(insert_sql, make_rows())
             mode = "synthetic"
+        _set_status(conn, source, mode, msg)
     print(f"[{source}] API failed ({msg}); "
           f"{'keeping last data' if mode == 'stale' else 'using synthetic data'}.")
     return mode
@@ -438,7 +633,8 @@ def parse_weather(payload):
 
     The ``fetched_at`` column holds the hour the reading is *for* (Taipei
     local time).  The response includes forecast hours for the rest of today.
-    Hours without a temperature are skipped.
+    Hours without a plausible temperature or rainfall are skipped, not filled
+    in; wind and weather code are optional.
     """
     hourly = payload["hourly"]
     times = hourly["time"]
@@ -451,10 +647,11 @@ def parse_weather(payload):
 
     rows = []
     for t, temp, precip, wind, code in zip(times, temps, precips, winds, codes):
-        temp = _to_float(temp)
-        if not t or temp is None:
+        temp = _to_float(temp, lo=-60.0, hi=60.0)
+        precip = _to_float(precip, lo=0.0, hi=2000.0)
+        if _parse_stamp(t) is None or temp is None or precip is None:
             continue
-        rows.append((str(t), temp, _to_float(precip, 0.0), _to_float(wind, 0.0), _to_int(code, 0)))
+        rows.append((str(t), temp, precip, _to_float(wind, lo=0.0, hi=500.0), _to_int(code, lo=0, hi=200)))
     if not rows:
         raise ValueError("Open-Meteo response contained no usable hours")
     return rows
@@ -472,7 +669,7 @@ def fetch_weather():
         # readers never see an empty table.
         conn.execute("DELETE FROM weather_hourly")
         conn.executemany(_WEATHER_INSERT, rows)
-        _set_status(conn, "weather", "live", f"{len(rows)} hours")
+        _set_status(conn, "weather", "live", f"{len(rows)} hours", row_count=len(rows))
     print(f"[Weather] Inserted {len(rows)} hourly rows.")
     return "live"
 
@@ -532,7 +729,8 @@ def parse_aqi(payload, fetched_at, county=AQI_COUNTY):
     """Turn a MOENV aqx_p_432 response into aqi_snapshot rows for one county.
 
     The API returns either a bare list or ``{"records": [...]}``.  Stations
-    whose AQI is missing (maintenance) are skipped rather than counted as 0.
+    whose AQI is missing (maintenance) or implausible are skipped rather than
+    counted as 0; a missing PM reading is stored as NULL, not as 0.
     """
     records = payload.get("records", []) if isinstance(payload, dict) else payload
     if not isinstance(records, list):
@@ -544,14 +742,15 @@ def parse_aqi(payload, fetched_at, county=AQI_COUNTY):
             continue
         if county and rec.get("county") != county:
             continue
-        aqi = _to_int(rec.get("aqi"))
-        if aqi is None or not rec.get("sitename"):
+        aqi = _to_int(rec.get("aqi"), lo=0, hi=1000)
+        name = clean_text(rec.get("sitename"), 20)
+        if aqi is None or not name:
             continue
         rows.append((
             fetched_at,
-            str(rec["sitename"]), str(rec.get("county") or ""),
-            aqi, str(rec.get("status") or ""),
-            _to_float(rec.get("pm2.5"), 0.0), _to_float(rec.get("pm10"), 0.0),
+            name, clean_text(rec.get("county"), 20),
+            aqi, clean_text(rec.get("status"), 20),
+            _to_float(rec.get("pm2.5"), lo=0.0, hi=5000.0), _to_float(rec.get("pm10"), lo=0.0, hi=5000.0),
         ))
     if not rows:
         raise ValueError(f"AQI payload contained no usable stations for {county}")
@@ -587,14 +786,10 @@ def fetch_aqi():
             raise RuntimeError(f"{AQI_API_KEY_ENV} is not set")
         payload = _get_json(AQI_URL, params={"api_key": api_key, "limit": 1000, "format": "JSON"})
         rows = parse_aqi(payload, fetched_at)
+        _store_snapshot("aqi", "aqi_snapshot", _AQI_INSERT, rows, fetched_at, "stations")
     except Exception as e:
         return _fallback("aqi", "aqi_snapshot", e,
                          lambda: synthetic_aqi_rows(fetched_at), _AQI_INSERT)
-
-    with db() as conn:
-        conn.executemany(_AQI_INSERT, rows)
-        _prune_snapshots(conn, "aqi_snapshot")
-        _set_status(conn, "aqi", "live", f"{len(rows)} stations")
     print(f"[AQI] Inserted {len(rows)} stations.")
     return "live"
 
@@ -616,13 +811,27 @@ def run_steps(steps):
     return results
 
 
-def run_all():
+def _run(steps):
+    init_db()
+    results = run_steps(steps)
+    _last_run["finished"] = time.monotonic()
+    _last_run["results"] = results
+    return results
+
+
+def run_all(force=True):
     """Run the whole pipeline.  Serialised: concurrent callers (several
-    browser sessions, the scheduler) wait instead of running it twice at once."""
+    browser sessions, the scheduler) wait instead of running it twice at once.
+
+    With ``force=False`` (the refresh button, which any visitor can press) the
+    run is skipped and None returned when one finished under a minute ago.
+    """
     with _RUN_LOCK:
+        finished = _last_run["finished"]
+        if not force and finished is not None and time.monotonic() - finished < MIN_RUN_INTERVAL:
+            return None
         print(f"[ETL] Running at {now_taipei().strftime('%Y-%m-%d %H:%M:%S')} (Taipei)")
-        init_db()
-        results = run_steps((("mrt", fetch_mrt_data),) + LIVE_STEPS)
+        results = _run((("mrt", fetch_mrt_data),) + LIVE_STEPS)
         print(f"[ETL] Done: {results}")
         return results
 
@@ -630,27 +839,36 @@ def run_all():
 def refresh_live():
     """Refresh the frequently changing sources (used by the scheduler)."""
     with _RUN_LOCK:
-        init_db()
-        return run_steps((("mrt", fetch_mrt_data),) + LIVE_STEPS)
+        return _run((("mrt", fetch_mrt_data),) + LIVE_STEPS)
+
+
+def _needs_run(now=None):
+    """True when a table is empty or the last attempt for a live source is
+    older than REFRESH_MAX_AGE (e.g. the app was off overnight)."""
+    now = now or now_taipei()
+    with db() as conn:
+        if any(_table_count(conn, t) == 0 for t in _TABLES):
+            return True
+        status = read_status(conn)
+    for source in LIVE_SOURCES:
+        attempted = _parse_stamp(status.get(source, {}).get("updated_at"))
+        if attempted is None or now - attempted > REFRESH_MAX_AGE:
+            return True
+    return False
 
 
 def ensure_data():
-    """Create the schema and, if any table is still empty, run the pipeline.
+    """Create the schema and run the pipeline when data is missing or old.
 
-    Cheap when data exists, so it is safe to call on every Streamlit rerun.
-    Returns True when the pipeline was run.
+    Cheap when data is current, so it is safe to call on every Streamlit
+    rerun.  Returns True when the pipeline was run.
     """
     init_db()
-
-    def missing():
-        with db() as conn:
-            return [t for t in _TABLES if _table_count(conn, t) == 0]
-
-    if not missing():
+    if not _needs_run():
         return False
     with _RUN_LOCK:
-        # Another session may have filled the tables while we waited.
-        if not missing():
+        # Another session may have refreshed while we waited for the lock.
+        if not _needs_run():
             return False
         run_all()
     return True
