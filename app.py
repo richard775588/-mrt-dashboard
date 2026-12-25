@@ -17,13 +17,15 @@ from contextlib import closing
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from etl.pipeline import (
     run_all, ensure_data, get_conn, get_json, read_status, source_state, now_taipei,
-    current_weather_index, STATION_COORDS, HTTP_HEADERS,
+    current_weather_index, mrt_state, STATION_COORDS, HTTP_HEADERS, REAL,
 )
+from etl.ridership import RIDERSHIP_ATTRIBUTION, RIDERSHIP_PAGE
 from etl.scheduler import start_scheduler
 from etl.text import clean_text, esc
 from etl.transit import (
     haversine, nearest_bus_stop, next_buses, month_over_month,
     nearest_aqi_station, parse_geocode,
+    station_months, yearly_totals, yearly_growth, youbike_station_for,
 )
 
 # Start background refresh scheduler. Streamlit re-runs this script on every
@@ -101,6 +103,11 @@ def _load(sql, source, text_cols=()):
         conn.execute("BEGIN")
         df = pd.read_sql(sql, conn)
         status = read_status(conn).get(source)
+    # Every row says where it came from.  Rows without the "real" mark (demo
+    # rows, or rows written by older code that had no such mark) are never
+    # credited to the real source, whatever the status table says.
+    if "origin" not in df.columns or not (df["origin"] == REAL).all():
+        status = None
     for col in text_cols:  # names come from third parties: see etl/text.py
         df[col] = df[col].map(clean_text)
     return df, status
@@ -211,6 +218,7 @@ COLOR_LINE = {
     "中和新蘆線": "#F5A700",
     "文湖線":     "#C48B20",
     "松山新店線": "#008659",
+    "環狀線":     "#FFDB00",
 }
 
 
@@ -246,17 +254,7 @@ with st.sidebar:
             st.error(f"資料更新失敗：{type(_e).__name__}")
 
     st.markdown("---")
-    st.markdown("""
-    **資料來源**
-    - 🚇 捷運旅次：**示範用模擬資料**（程式產生，非台北捷運的真實統計）
-    - 🚲 YouBike 2.0 即時 API
-    - 🌤️ Open-Meteo 氣象 API
-    - 🌬️ 環境部 AQI API（未設定金鑰時為示範資料）
-
-    API 無法連線且尚無資料時，會以示範資料代替，並在數字旁標示。
-
-    **自動刷新**：每 5 分鐘
-    """)
+    _sources_box = st.container()  # filled once the origin of the data is known
 
 
 # ── Ensure data exists ────────────────────────────────────────────────────────
@@ -279,10 +277,12 @@ except Exception as _e:
 # real data.  Every panel names its sources via tag()/T()/section(), which add
 # a visible note whenever a source is generated ("示範資料") or real but no
 # longer current ("非即時").  A source without a status row counts as generated.
-SOURCE_LABELS = {"mrt": "捷運旅次", "youbike": "YouBike", "weather": "天氣", "aqi": "AQI"}
+SOURCE_LABELS = {"mrt": "捷運進站人次", "youbike": "YouBike", "weather": "天氣", "aqi": "AQI"}
 _NOW = now_taipei()
 SRC = {
-    "mrt": {"kind": "generated", "as_of": None},  # build_mrt_rows(): always generated
+    # Real only when the rows carry the "real" mark and the status agrees;
+    # as_of is the newest month loaded, not a clock time.
+    "mrt": mrt_state(_st_mrt, zip(df_mrt["year"], df_mrt["month"]) if _st_mrt else (), _NOW),
     "youbike": source_state(_st_youbike, _NOW),
     "weather": source_state(_st_weather, _NOW),
     "aqi": source_state(_st_aqi, _NOW),
@@ -294,6 +294,8 @@ def origin_text(source):
     state = SRC[source]
     if state["kind"] == "generated":
         return "示範資料"
+    if state["kind"] == "stale" and source == "mrt":
+        return f"非最新，資料至 {state['as_of'][0]}年{state['as_of'][1]}月"
     if state["kind"] == "stale":
         return f"非即時，{state['as_of']:%m/%d %H:%M} 的資料"
     return ""
@@ -323,10 +325,30 @@ def section(text, *sources):
     st.markdown(f"<div class='section-header'>{text} {tag(*sources)}</div>", unsafe_allow_html=True)
 
 
+# The ridership source is only credited when its numbers are on screen.
+if SRC["mrt"]["kind"] == "generated":
+    _mrt_source = "捷運進站人次：**示範用模擬資料**（程式產生，非台北捷運的真實統計；尚未成功下載官方統計檔）"
+else:
+    _mrt_source = (f"捷運進站人次：{RIDERSHIP_ATTRIBUTION}"
+                   f"（每月公布，資料至 {SRC['mrt']['as_of'][0]}年{SRC['mrt']['as_of'][1]}月）")
+_sources_box.markdown(f"""
+**資料來源**
+- 🚇 {_mrt_source}
+- 🚲 YouBike 2.0 即時 API
+- 🌤️ Open-Meteo 氣象 API
+- 🌬️ 環境部 AQI API（未設定金鑰時為示範資料）
+
+API 無法連線且尚無資料時，會以示範資料代替，並在數字旁標示。
+
+**自動刷新**：每 5 分鐘（捷運統計每月更新）
+""")
+
 _notes = []
 for _src, _label in SOURCE_LABELS.items():
     if SRC[_src]["kind"] == "generated":
         _notes.append(f"{_label}：示範資料")
+    elif SRC[_src]["kind"] == "stale" and _src == "mrt":
+        _notes.append(f"{_label}：{origin_text(_src)}")
     elif SRC[_src]["kind"] == "stale":
         _notes.append(f"{_label}：非即時，顯示上次資料（{SRC[_src]['as_of']:%m/%d %H:%M}）")
 if _notes:
@@ -338,12 +360,17 @@ df_mrt_f = df_mrt[
     (df_mrt["year"] >= year_range[0]) &
     (df_mrt["year"] <= year_range[1])
 ]
+# The same selection with every station counted once (an interchange station
+# has one row per line): the basis of every total.
+df_mrt_s = station_months(df_mrt_f)
 
 # ── Header ────────────────────────────────────────────────────────────────────
 def _source_time(source):
     state = SRC[source]
     if state["kind"] == "generated":
         return f"{SOURCE_LABELS[source]} 示範資料"
+    if source == "mrt":  # monthly data: say which month, not a clock time
+        return f"{SOURCE_LABELS[source]} {state['as_of'][0]}年{state['as_of'][1]}月"
     return f"{SOURCE_LABELS[source]} {state['as_of']:%m/%d %H:%M}"
 
 
@@ -362,12 +389,12 @@ k1, k2, k3, k4, k5 = st.columns(5)
 
 # Total passengers in the last month of the selection
 # (previous month is looked up across the year boundary; None = not available)
-total_pass, delta_pass, _latest_month = month_over_month(df_mrt_f)
+total_pass, delta_pass, _latest_month = month_over_month(df_mrt_s)
 if total_pass is None:
-    _pass_value, _pass_label = "—", "捷運總旅次（所選範圍無資料）"
+    _pass_value, _pass_label = "—", "捷運總進站人次（所選範圍無資料）"
 else:
     _pass_value = f"{total_pass/1e6:.1f}M"
-    _pass_label = f"{_latest_month[0]}年{_latest_month[1]}月捷運總旅次"
+    _pass_label = f"{_latest_month[0]}年{_latest_month[1]}月捷運總進站人次"
 if delta_pass is None:
     _delta_html = "<div class='metric-delta'>— vs 上月</div>"
 else:
@@ -479,8 +506,10 @@ with tab0:
         with col_btn:
             if st.button("🔍 取得我的位置", width="stretch"):
                 st.session_state["get_loc"] = True
-        st.caption("使用定位時，您的約略位置（四捨五入後）會傳給 Open-Meteo（天氣）與 TDX（附近公車站），"
-                   "輸入的目的地文字會傳給 OpenStreetMap Nominatim（地址查詢）。本站不會把您的位置寫入資料庫。")
+        st.caption("使用定位時，您的約略位置（四捨五入到小數 3 位，約 100 公尺）會傳給 Open-Meteo（天氣）與 TDX（附近公車站），"
+                   "輸入的目的地文字會傳給 OpenStreetMap Nominatim（地址查詢）。"
+                   "地圖底圖由 CARTO 提供：您的瀏覽器會直接向 CARTO 下載所看區域的地圖圖磚，對方因此可得知您的 IP 與大致查看的區域。"
+                   "本站不會把您的位置寫入資料庫。")
 
         if st.session_state.get("get_loc"):
             loc = get_geolocation()
@@ -621,7 +650,7 @@ with tab0:
                 st.markdown("---")
 
                 # ── 通勤時間預測 ──────────────────────────────────────────────
-                section("🧭 通勤時間預測")
+                section("🧭 通勤時間預測", "youbike")
                 dest_input = st.text_input("輸入目的地（例如：台北101、台大、信義區）", key="dest_input")
 
                 if dest_input:
@@ -726,7 +755,7 @@ with tab0:
                             else:  # 公車
                                 try:
                                     # Nearest stop within 400 m, then its arrivals.
-                                    bus_stop = lookup_nearby_bus(round(user_lat, 4), round(user_lng, 4))
+                                    bus_stop = lookup_nearby_bus(round(user_lat, 3), round(user_lng, 3))
                                     if bus_stop is None:
                                         raise LookupError("no bus stop nearby")
                                     top_stop_name = bus_stop["name"]
@@ -836,44 +865,67 @@ with tab0:
 # TAB 1: MRT Analysis
 # ─────────────────────────────────────────────────────────────────────────────
 with tab1:
-    st.warning("本頁所有捷運旅次數字都是程式產生的**示範用模擬資料**，不是台北捷運公司的真實統計，請勿引用。")
-    section("各路線月旅次趨勢", "mrt")
+    if SRC["mrt"]["kind"] == "generated":
+        st.warning("本頁所有捷運進站人次數字都是程式產生的**示範用模擬資料**，不是台北捷運公司的真實統計，請勿引用。"
+                   "（尚未成功下載官方統計檔；下載成功後會自動換成真實資料。）")
+    else:
+        _months = SRC["mrt"]["months"]
+        _missing = SRC["mrt"]["missing"]
+        _coverage = (f"資料來源：[{RIDERSHIP_ATTRIBUTION}]({RIDERSHIP_PAGE})（每月公布一次；本頁把每日各站進站人次加總成月合計）。"
+                     f"已載入 {len(_months)} 個月：{_months[0][0]}年{_months[0][1]}月 ～ {_months[-1][0]}年{_months[-1][1]}月。")
+        if _missing:
+            _coverage += (f"其中 {len(_missing)} 個月尚未載入或官方檔案無法使用（"
+                          + "、".join(f"{y}/{m:02d}" for y, m in _missing[-6:])
+                          + ("等" if len(_missing) > 6 else "") + "），圖表中為空白，不以估計值填補。")
+        st.caption(_coverage)
+        st.caption("官方統計檔只有各站每日的進站、出站人次，沒有分路線，也沒有分時資料。"
+                   "「各路線」的數字是該路線所有車站的進站人次合計，轉乘站會計入每一條經過的路線，"
+                   "所以各路線不能相加；全系統合計則每站只算一次。")
+        if "環狀線" in selected_lines:
+            st.caption("⚠️ 環狀線：官方檔案自 2023 年 5 月起沒有環狀線各站的出站人次，進站人次也比先前月份大幅減少"
+                       "（部分車站在 2024 年有數個月為 0）。本頁照官方檔案顯示，該線 2023 年 5 月以後的數字可能不完整，"
+                       "請勿與之前的月份直接比較。")
+    section("各路線車站月進站人次趨勢", "mrt")
 
     if not df_mrt_f.empty:
-        # Monthly total by line
+        # Monthly total by line.  Months that are not loaded stay empty: the
+        # index covers every month so that the line breaks instead of bridging.
         df_line_monthly = df_mrt_f.groupby(["year", "month", "line"])["passengers"].sum().reset_index()
         df_line_monthly["date"] = pd.to_datetime(
             df_line_monthly["year"].astype(str) + "-" + df_line_monthly["month"].astype(str).str.zfill(2) + "-01"
         )
+        _all_months = pd.date_range(df_line_monthly["date"].min(), df_line_monthly["date"].max(), freq="MS")
 
         fig_trend = go.Figure()
         for line in selected_lines:
-            d = df_line_monthly[df_line_monthly["line"] == line]
+            d = df_line_monthly[df_line_monthly["line"] == line].set_index("date")["passengers"].reindex(_all_months)
             fig_trend.add_trace(go.Scatter(
-                x=d["date"], y=d["passengers"] / 1e6,
+                x=d.index, y=d.values / 1e6,
                 name=line, mode="lines+markers",
                 line=dict(color=COLOR_LINE.get(line, "#888"), width=2),
-                marker=dict(size=4),
-                hovertemplate="%{x|%Y-%m}<br>%{y:.2f}M 旅次<extra>" + line + "</extra>"
+                marker=dict(size=4), connectgaps=False,
+                hovertemplate="%{x|%Y-%m}<br>%{y:.2f}M 進站人次<extra>" + line + "</extra>"
             ))
 
-        # COVID annotation
-        fig_trend.add_vrect(x0="2021-01-01", x1="2022-12-31",
-                            fillcolor="#f87171", opacity=0.05,
-                            annotation_text="COVID-19 影響期", annotation_position="top left",
-                            annotation_font_color="#f87171", annotation_font_size=10)
+        # Level 3 epidemic alert in Taiwan: 2021-05-19 to 2021-07-26
+        if _all_months.min() <= pd.Timestamp("2021-07-01") and _all_months.max() >= pd.Timestamp("2021-05-01"):
+            fig_trend.add_vrect(x0="2021-05-15", x1="2021-07-27",
+                                fillcolor="#f87171", opacity=0.08,
+                                annotation_text="COVID-19 三級警戒", annotation_position="top left",
+                                annotation_font_color="#f87171", annotation_font_size=10)
 
         fig_trend.update_layout(**PLOTLY_LAYOUT, height=360,
-                                title=dict(text=T("捷運各路線月旅次（百萬）", "mrt"), font=dict(size=14)))
+                                title=dict(text=T("捷運各路線車站月進站人次（百萬；轉乘站計入每條路線）", "mrt"),
+                                           font=dict(size=14)))
         st.plotly_chart(fig_trend, width="stretch")
 
     col_a, col_b = st.columns(2)
+    _ym_text = f"{_latest_month[0]}年{_latest_month[1]}月" if _latest_month else ""
 
     with col_a:
-        section("熱門站點排行（最新月份）", "mrt")
-        if not df_mrt_f.empty:
-            latest_m = df_mrt_f[df_mrt_f["year"] == df_mrt_f["year"].max()]
-            latest_m = latest_m[latest_m["month"] == latest_m["month"].max()]
+        section(f"熱門站點排行（{_ym_text or '最新月份'}）", "mrt")
+        if not df_mrt_s.empty:
+            latest_m = df_mrt_s[(df_mrt_s["year"] == _latest_month[0]) & (df_mrt_s["month"] == _latest_month[1])]
             top20 = latest_m.groupby("station")["passengers"].sum().sort_values(ascending=True).tail(20)
 
             fig_bar = go.Figure(go.Bar(
@@ -885,50 +937,56 @@ with tab1:
                     colorscale=[[0, "#1a3a6e"], [0.5, "#4a6cf7"], [1, "#7c9ef5"]],
                     showscale=False,
                 ),
-                hovertemplate="%{y}<br>%{x:.0f}K 旅次<extra></extra>"
+                hovertemplate="%{y}<br>%{x:.0f}K 進站人次<extra></extra>"
             ))
             fig_bar.update_layout(**PLOTLY_LAYOUT, height=480,
-                                  title=dict(text=T("旅次前20站（千人次）", "mrt"), font=dict(size=13)),
-                                  xaxis_title="旅次（千）")
+                                  title=dict(text=T(f"{_ym_text}進站人次前20站（千人次）", "mrt"), font=dict(size=13)),
+                                  xaxis_title="進站人次（千）")
             st.plotly_chart(fig_bar, width="stretch")
 
     with col_b:
-        section("各路線旅次佔比", "mrt")
+        section(f"各路線車站進站人次（{_ym_text or '最新月份'}）", "mrt")
         if not df_mrt_f.empty:
-            line_total = df_mrt_f.groupby("line")["passengers"].sum()
-            fig_pie = go.Figure(go.Pie(
-                labels=line_total.index,
-                values=line_total.values,
-                marker_colors=[COLOR_LINE.get(l, "#888") for l in line_total.index],
-                hole=0.45,
-                textinfo="label+percent",
-                hovertemplate="%{label}<br>%{value:,.0f} 旅次<extra></extra>"
+            # A bar per line, not a pie: interchange stations are in several
+            # lines, so the lines are not shares of one whole.
+            _latest_rows = df_mrt_f[(df_mrt_f["year"] == _latest_month[0]) & (df_mrt_f["month"] == _latest_month[1])]
+            line_total = _latest_rows.groupby("line")["passengers"].sum().sort_values()
+            fig_pie = go.Figure(go.Bar(
+                y=line_total.index,
+                x=line_total.values / 1e6,
+                orientation="h",
+                marker_color=[COLOR_LINE.get(l, "#888") for l in line_total.index],
+                hovertemplate="%{y}<br>%{x:.2f}M 進站人次<extra></extra>"
             ))
             fig_pie.update_layout(**PLOTLY_LAYOUT, height=280,
-                                  title=dict(text=T("各路線總旅次佔比", "mrt"), font=dict(size=13)),
+                                  title=dict(text=T("各路線車站進站人次（百萬；轉乘站重複計入，不可相加）", "mrt"),
+                                             font=dict(size=13)),
                                   showlegend=False)
             st.plotly_chart(fig_pie, width="stretch")
 
-        section("年度旅次比較", "mrt")
-        if not df_mrt_f.empty:
-            yr_total = df_mrt_f.groupby("year")["passengers"].sum().reset_index()
-            yr_total["color"] = yr_total["passengers"].apply(
-                lambda x: "#f87171" if x == yr_total["passengers"].min()
-                          else ("#4ade80" if x == yr_total["passengers"].max() else "#5c7cfa")
-            )
+        section("年度進站人次比較", "mrt")
+        if not df_mrt_s.empty:
+            _years = yearly_totals(df_mrt_s)
+            _full = [total for _, total, n in _years if n == 12]
             fig_yr = go.Figure(go.Bar(
-                x=yr_total["year"].astype(str), y=yr_total["passengers"] / 1e6,
-                marker_color=yr_total["color"],
-                hovertemplate="%{x}<br>%{y:.1f}M 旅次<extra></extra>"
+                # a year with fewer than 12 months says so on its label
+                x=[str(y) if n == 12 else f"{y}（{n}個月）" for y, _, n in _years],
+                y=[total / 1e6 for _, total, _ in _years],
+                marker_color=["#3a3f5c" if n < 12 else
+                              ("#f87171" if total == min(_full) else
+                               ("#4ade80" if total == max(_full) else "#5c7cfa"))
+                              for _, total, n in _years],
+                hovertemplate="%{x}<br>%{y:.1f}M 進站人次<extra></extra>"
             ))
             fig_yr.update_layout(**PLOTLY_LAYOUT, height=200,
-                                 title=dict(text=T("年度總旅次（百萬）", "mrt"), font=dict(size=13)))
+                                 title=dict(text=T("年度總進站人次（百萬；未滿 12 個月的年度已註明）", "mrt"),
+                                            font=dict(size=13)))
             st.plotly_chart(fig_yr, width="stretch")
 
     # Heatmap
-    section("月份熱力圖：旅次分布", "mrt")
-    if not df_mrt_f.empty:
-        pivot = df_mrt_f.groupby(["year", "month"])["passengers"].sum().reset_index()
+    section("月份熱力圖：進站人次分布", "mrt")
+    if not df_mrt_s.empty:
+        pivot = df_mrt_s.groupby(["year", "month"])["passengers"].sum().reset_index()
         pivot = pivot.pivot(index="year", columns="month", values="passengers")
         month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
                        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -938,11 +996,11 @@ with tab1:
             x=[month_names[m-1] for m in pivot.columns],
             y=pivot.index.astype(str),
             colorscale=[[0, "#0d1b3e"], [0.4, "#2b4ea8"], [0.7, "#5c7cfa"], [1, "#93b4ff"]],
-            hovertemplate="Year %{y} · %{x}<br>%{z:.1f}M 旅次<extra></extra>",
-            colorbar=dict(title="百萬旅次", tickfont=dict(color="#8b8fa8"))
+            hovertemplate="Year %{y} · %{x}<br>%{z:.1f}M 進站人次<extra></extra>",
+            colorbar=dict(title="百萬進站人次", tickfont=dict(color="#8b8fa8"))
         ))
         fig_heat.update_layout(**PLOTLY_LAYOUT, height=220,
-                               title=dict(text=T("年月旅次熱力圖（COVID影響清晰可見）", "mrt"), font=dict(size=13)))
+                               title=dict(text=T("年月進站人次熱力圖（空白＝無資料）", "mrt"), font=dict(size=13)))
         st.plotly_chart(fig_heat, width="stretch")
 
 
@@ -1089,8 +1147,8 @@ with tab3:
                 color="rain_type",
                 color_discrete_map={"有雨": "#60a5fa", "無雨": "#f59e0b"},
                 trendline="lowess",
-                labels={"temperature": "氣溫 (°C)", "passengers_M": "旅次（百萬）"},
-                title="氣溫 vs 旅次（示範：以公式產生的模擬資料，非實測）",
+                labels={"temperature": "氣溫 (°C)", "passengers_M": "進站人次（百萬）"},
+                title="氣溫 vs 進站人次（示範：以公式產生的模擬資料，非實測）",
                 height=300,
             )
             fig_scatter.update_layout(**PLOTLY_LAYOUT)
@@ -1099,7 +1157,9 @@ with tab3:
 
         # Monthly seasonal pattern
         section("捷運季節性模式（月份）", "mrt")
-        seasonal = df_mrt_f.groupby("month")["passengers"].mean().reset_index()
+        # mean over the years of each calendar month's system total
+        seasonal = (df_mrt_s.groupby(["year", "month"])["passengers"].sum().reset_index()
+                    .groupby("month")["passengers"].mean().reset_index())
         seasonal["month_name"] = seasonal["month"].map({
             1:"1月",2:"2月",3:"3月",4:"4月",5:"5月",6:"6月",
             7:"7月",8:"8月",9:"9月",10:"10月",11:"11月",12:"12月"
@@ -1112,17 +1172,16 @@ with tab3:
                 colorscale=[[0,"#1a3a2a"],[0.5,"#2a6e4f"],[1,"#4ade80"]],
                 showscale=False,
             ),
-            hovertemplate="%{x}<br>平均 %{y:.2f}M 旅次<extra></extra>",
+            hovertemplate="%{x}<br>平均 %{y:.2f}M 進站人次<extra></extra>",
         ))
-        _feb = seasonal[seasonal["month"] == 2]["passengers"]
-        if not _feb.empty:  # the selected year range may not include a February
-            fig_seasonal.add_annotation(
-                x="2月", y=_feb.values[0]/1e6 + 0.05,
-                text="農曆新年\n旅次下降", showarrow=True, arrowhead=2,
-                font=dict(color="#f87171", size=11), arrowcolor="#f87171",
-            )
+        _low = seasonal.loc[seasonal["passengers"].idxmin()]  # stated from the data, not assumed
+        fig_seasonal.add_annotation(
+            x=_low["month_name"], y=_low["passengers"] / 1e6,
+            text="平均最低的月份", showarrow=True, arrowhead=2,
+            font=dict(color="#f87171", size=11), arrowcolor="#f87171",
+        )
         fig_seasonal.update_layout(**PLOTLY_LAYOUT, height=300,
-                                   title=dict(text=T("月份平均旅次（百萬）", "mrt"), font=dict(size=13)))
+                                   title=dict(text=T("各月份平均進站人次（百萬；所選年份的同月平均）", "mrt"), font=dict(size=13)))
         st.plotly_chart(fig_seasonal, width="stretch")
 
 
@@ -1214,44 +1273,50 @@ with tab5:
     section("城市移動力綜合趨勢分析", "mrt")
 
     if not df_mrt_f.empty:
-        # Year-over-year growth rate
-        yearly = df_mrt_f.groupby(["year", "line"])["passengers"].sum().reset_index()
-        yearly_total = df_mrt_f.groupby("year")["passengers"].sum().reset_index()
-        yearly_total["growth"] = yearly_total["passengers"].pct_change() * 100
+        # Year-over-year growth, only between the same months of two years
+        _growth = yearly_growth(df_mrt_s)
+        _n_months = {year: n for year, _, n in yearly_totals(df_mrt_s)}
+        # Average month per line and year: comparable even when a year is incomplete
+        yearly = df_mrt_f.groupby(["year", "line"]).agg(
+            passengers=("passengers", "sum"), months=("month", "nunique")).reset_index()
+        yearly["monthly_avg"] = yearly["passengers"] / yearly["months"]
 
         col_t1, col_t2 = st.columns(2)
 
         with col_t1:
-            fig_growth = go.Figure()
-            colors_g = ["#f87171", "#fbbf24", "#4ade80", "#60a5fa", "#a78bfa"]
-            for i, year in enumerate(yearly_total["year"].unique()):
-                row = yearly_total[yearly_total["year"] == year]
-                growth = row["growth"].values[0] if not row["growth"].isna().all() else 0
-                fig_growth.add_trace(go.Bar(
-                    x=[str(year)], y=[growth],
-                    name=str(year),
-                    marker_color=colors_g[i % len(colors_g)],
-                    hovertemplate=f"{year}<br>YoY: %{{y:.1f}}%<extra></extra>"
-                ))
-            fig_growth.add_hline(y=0, line_color="#4a4d5e", line_width=1)
-            fig_growth.update_layout(**PLOTLY_LAYOUT, height=300,
-                                     title=dict(text=T("年增率 % (YoY)", "mrt"), font=dict(size=13)),
-                                     showlegend=False, yaxis_title="年增率 (%)")
-            st.plotly_chart(fig_growth, width="stretch")
+            if _growth:
+                fig_growth = go.Figure()
+                colors_g = ["#f87171", "#fbbf24", "#4ade80", "#60a5fa", "#a78bfa"]
+                for i, (year, growth) in enumerate(_growth.items()):
+                    _label = str(year) if _n_months[year] == 12 else f"{year}（{_n_months[year]}個月同期）"
+                    fig_growth.add_trace(go.Bar(
+                        x=[_label], y=[growth],
+                        name=str(year),
+                        marker_color=colors_g[i % len(colors_g)],
+                        hovertemplate=f"{_label}<br>YoY: %{{y:.1f}}%<extra></extra>"
+                    ))
+                fig_growth.add_hline(y=0, line_color="#4a4d5e", line_width=1)
+                fig_growth.update_layout(**PLOTLY_LAYOUT, height=300,
+                                         title=dict(text=T("年增率 % (YoY；與前一年相同月份比較)", "mrt"), font=dict(size=13)),
+                                         showlegend=False, yaxis_title="年增率 (%)")
+                st.plotly_chart(fig_growth, width="stretch")
+            else:
+                st.info("需要連續兩年、相同月份的資料才能計算年增率。")
 
         with col_t2:
-            # Stacked area by line
+            # Lines, not a stacked area: the lines share interchange stations
             fig_area = go.Figure()
             for line in selected_lines:
                 d = yearly[yearly["line"] == line]
                 fig_area.add_trace(go.Scatter(
-                    x=d["year"].astype(str), y=d["passengers"] / 1e6,
-                    name=line, stackgroup="one", mode="none",
-                    fillcolor=COLOR_LINE.get(line, "#888"),
-                    hovertemplate="%{x}<br>%{y:.1f}M<extra>" + line + "</extra>"
+                    x=d["year"].astype(str), y=d["monthly_avg"] / 1e6,
+                    name=line, mode="lines+markers",
+                    line=dict(color=COLOR_LINE.get(line, "#888"), width=2),
+                    hovertemplate="%{x}<br>月均 %{y:.2f}M<extra>" + line + "</extra>"
                 ))
             fig_area.update_layout(**PLOTLY_LAYOUT, height=300,
-                                   title=dict(text=T("各路線旅次堆疊圖（百萬）", "mrt"), font=dict(size=13)))
+                                   title=dict(text=T("各路線車站月均進站人次（百萬/月；轉乘站計入每條路線）", "mrt"),
+                                              font=dict(size=13)))
             st.plotly_chart(fig_area, width="stretch")
 
         # MRT vs YouBike comparison
@@ -1260,24 +1325,18 @@ with tab5:
             col_t3, col_t4 = st.columns(2)
 
             with col_t3:
-                # Stations near MRT
+                # YouBike docks named after an MRT station (exact station name)
+                _station_avg = df_mrt_s.groupby("station")["passengers"].mean()
                 stations_near = []
                 for _, ybrow in df_youbike.iterrows():
-                    name = ybrow["station_name"]
-                    if "捷運" in name:
-                        # find MRT station
-                        for mrt_st in STATION_COORDS:
-                            if mrt_st in name:
-                                mrt_monthly = df_mrt_f[
-                                    df_mrt_f["station"] == mrt_st
-                                ]["passengers"].mean()
-                                stations_near.append({
-                                    "station": mrt_st,
-                                    "mrt_avg_monthly": mrt_monthly / 1e3,
-                                    "youbike_avail": ybrow["available_bikes"],
-                                    "youbike_rate": ybrow["avail_rate"] if "avail_rate" in ybrow else 50,
-                                })
-                                break
+                    mrt_st = youbike_station_for(ybrow["station_name"], STATION_COORDS)
+                    if mrt_st is not None and mrt_st in _station_avg.index:
+                        stations_near.append({
+                            "station": mrt_st,
+                            "mrt_avg_monthly": _station_avg[mrt_st] / 1e3,
+                            "youbike_avail": ybrow["available_bikes"],
+                            "youbike_rate": ybrow["avail_rate"] if "avail_rate" in ybrow else 50,
+                        })
 
                 if stations_near:
                     df_cross = pd.DataFrame(stations_near)
@@ -1287,7 +1346,7 @@ with tab5:
                         color_continuous_scale=["#f87171", "#4ade80"],
                         text="station",
                         labels={
-                            "mrt_avg_monthly": "捷運平均月旅次（千）",
+                            "mrt_avg_monthly": "捷運站平均月進站人次（千）",
                             "youbike_avail": "YouBike 可借車數",
                             "youbike_rate": "可借率 %"
                         },
@@ -1331,10 +1390,12 @@ with tab5:
 
     # Footer
     st.markdown("---")
-    st.markdown("""
+    _mrt_credit = ("捷運進站人次為示範用模擬資料（非真實統計）" if SRC["mrt"]["kind"] == "generated"
+                   else f"捷運進站人次：{RIDERSHIP_ATTRIBUTION}")
+    st.markdown(f"""
     <div style='text-align:center;color:#555870;font-size:0.78rem;padding:16px 0;'>
       Taipei Pulse 台北脈動 ·
-      資料來源：捷運旅次為示範用模擬資料（非真實統計） / YouBike 2.0 / Open-Meteo / 環境部 AQI ·
-      ETL Pipeline 每 5 分鐘自動刷新
+      資料來源：{_mrt_credit} / YouBike 2.0 / Open-Meteo / 環境部 AQI ·
+      ETL Pipeline 每 5 分鐘自動刷新（捷運統計每月更新）
     </div>
     """, unsafe_allow_html=True)

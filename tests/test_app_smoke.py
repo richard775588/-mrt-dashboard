@@ -109,9 +109,9 @@ def test_all_apis_down_every_number_is_labelled_as_demo_data():
         assert DEMO in h, h
     # header line, sidebar and footer
     md = markdown(at)
-    assert "YouBike 示範資料 · 天氣 示範資料 · AQI 示範資料 · 捷運旅次 示範資料" in md
+    assert "YouBike 示範資料 · 天氣 示範資料 · AQI 示範資料 · 捷運進站人次 示範資料" in md
     caption = " ".join(c.value for c in at.sidebar.caption)
-    for name in ("捷運旅次", "YouBike", "天氣", "AQI"):
+    for name in ("捷運進站人次", "YouBike", "天氣", "AQI"):
         assert f"{name}：{DEMO}" in caption
     assert "非即時" not in everything(at)        # nothing is passed off as old real data
 
@@ -121,17 +121,18 @@ def test_mrt_ridership_is_never_credited_as_open_data(fake_api):
     at = run_app()
     text = everything(at)
     assert "台北捷運開放資料" not in text
-    assert "捷運旅次：**示範用模擬資料**" in text                     # sidebar source list
-    assert "捷運旅次為示範用模擬資料（非真實統計）" in text            # footer
+    assert "臺北大眾捷運" not in text and "各站進出量統計" not in text   # the real source is not credited
+    assert "捷運進站人次：**示範用模擬資料**" in text                     # sidebar source list
+    assert "捷運進站人次為示範用模擬資料（非真實統計）" in text            # footer
     assert any("示範用模擬資料" in w.value for w in at.warning)       # MRT tab notice
-    value, html = card(at, "捷運總旅次")
+    value, html = card(at, "捷運總進站人次")
     assert DEMO in html
-    mrt_titles = [t for t in chart_titles(at) if "旅次" in t or "年增率" in t or "捷運" in t]
+    mrt_titles = [t for t in chart_titles(at) if "進站人次" in t or "年增率" in t or "捷運" in t]
     assert len(mrt_titles) >= 9
     for title in mrt_titles:
         assert "示範" in title, title
-    assert f"捷運旅次：{DEMO}" in " ".join(c.value for c in at.sidebar.caption)
-    assert "捷運旅次 示範資料" in markdown(at)
+    assert f"捷運進站人次：{DEMO}" in " ".join(c.value for c in at.sidebar.caption)
+    assert "捷運進站人次 示範資料" in markdown(at)
 
 
 def test_live_sources_are_not_labelled_and_show_their_data_time(fake_api):
@@ -229,12 +230,15 @@ def test_data_from_yesterday_is_refreshed_or_marked_with_its_time(fake_api, api_
     monkeypatch.setattr(pipeline, "now_taipei", lambda: real_now)
     api_down()
     at = run_app()
-    stamp = f"{then:%m/%d %H:%M}"
-    for label in ("YouBike 可借車輛", "台北當前氣溫", "平均 AQI"):
+    # YouBike is dated by the feed's own update time (one minute before the fetch)
+    for label, when in (("YouBike 可借車輛", then - timedelta(minutes=1)),
+                        ("台北當前氣溫", then), ("平均 AQI", then)):
+        stamp = f"{when:%m/%d %H:%M}"
         html = card(at, label)[1]
         assert f"非即時，{stamp} 的資料" in html and DEMO not in html, label
-    assert f"YouBike {stamp}" in markdown(at)                         # header shows the data time
-    assert f"顯示上次資料（{stamp}）" in " ".join(c.value for c in at.sidebar.caption)
+    yb_stamp = f"{then - timedelta(minutes=1):%m/%d %H:%M}"
+    assert f"YouBike {yb_stamp}" in markdown(at)                      # header shows the data time
+    assert f"顯示上次資料（{yb_stamp}）" in " ".join(c.value for c in at.sidebar.caption)
     assert any(f"{stamp} 的資料" in t for t in chart_titles(at) if "AQI" in t)
 
 
@@ -267,7 +271,7 @@ def test_current_temperature_is_the_current_hour_not_tonights_forecast(fake_api,
 def test_kpi_names_the_month_it_shows(fake_api, monkeypatch):
     monkeypatch.setattr(pipeline, "now_taipei", lambda: datetime(2026, 12, 25, 9, 0))
     at = run_app()
-    value, html = card(at, "2026年11月捷運總旅次")
+    value, html = card(at, "2026年11月捷運總進站人次")
     assert value.endswith("M") and "本月" not in html
 
 
@@ -276,7 +280,7 @@ def test_january_with_only_the_current_year_selected_shows_no_data(monkeypatch):
     monkeypatch.setattr(pipeline, "now_taipei", lambda: datetime(2027, 1, 10, 9, 0))
     at = run_app()
     ok(at.sidebar.slider[0].set_value((2027, 2027)).run())
-    value, html = card(at, "捷運總旅次")
+    value, html = card(at, "捷運總進站人次")
     assert value == "—" and "所選範圍無資料" in html
 
 
@@ -286,7 +290,7 @@ def test_page_renders_in_february_with_only_current_year_selected(monkeypatch):
     monkeypatch.setattr(pipeline, "now_taipei", lambda: datetime(2027, 2, 10, 9, 0))
     at = run_app()
     ok(at.sidebar.slider[0].set_value((2027, 2027)).run())
-    assert card(at, "2027年1月捷運總旅次")[0].endswith("M")
+    assert card(at, "2027年1月捷運總進站人次")[0].endswith("M")
 
 
 def test_page_renders_when_database_is_unusable(monkeypatch, tmp_path):
@@ -311,10 +315,12 @@ def fake_location(monkeypatch, lat=25.0408, lng=121.5648):
                         lambda *a, **k: {"coords": {"latitude": lat, "longitude": lng}})
 
 
-def serve_trip_apis(monkeypatch, calls, geocoder=None, stop_name=None):
+def serve_trip_apis(monkeypatch, calls, geocoder=None, stop_name=None, params_log=None):
     """Answer the on-demand lookups from fixtures instead of the network."""
     def fake_request(self, method, url, *args, **kwargs):
         calls.append(url)
+        if params_log is not None:
+            params_log.append((url, kwargs.get("params")))
         if "nominatim" in url:
             body = geocoder if geocoder is not None else [
                 {"lat": "25.0339", "lon": "121.5645", "display_name": HOSTILE_PLACE + ", 信義區, 臺北市"}]
@@ -470,3 +476,193 @@ def test_geocoder_result_without_a_name_and_no_result(monkeypatch, fake_api):
     serve_trip_apis(monkeypatch, calls, geocoder=[])
     ok(at.text_input(key="dest_input").set_value("不存在的地方").run())
     assert any("找不到目的地" in w.value for w in at.warning)
+
+
+# ── Real ridership (official monthly file) ───────────────────────────────────
+
+MRT_NOW = datetime(2026, 12, 25, 9, 0)
+
+
+def chart_by_title(at, part):
+    found = []
+    for chart in at.get("plotly_chart"):
+        spec = json.loads(chart.proto.spec)
+        title = spec.get("layout", {}).get("title", {})
+        if isinstance(title, dict) and part in (title.get("text") or ""):
+            found.append(spec)
+    assert len(found) == 1, (part, chart_titles(at))
+    return found[0]
+
+
+def numbers(values):
+    """Plotly sends NumPy arrays as base64; plain lists stay lists."""
+    if isinstance(values, dict) and "bdata" in values:
+        import base64
+        import numpy as np
+        return np.frombuffer(base64.b64decode(values["bdata"]), dtype=values["dtype"]).tolist()
+    return list(values)
+
+
+def test_real_ridership_is_shown_with_its_month_and_source(fake_api, metro_files, monkeypatch):
+    monkeypatch.setattr(pipeline, "now_taipei", lambda: MRT_NOW)
+    at = run_app()
+    text = everything(at)
+    # the KPI is the official total with every station counted once
+    # (67,946,914 entries; summing the per-line rows would give about 84 M)
+    value, html = card(at, "2026年11月捷運總進站人次")
+    assert value == "67.9M"
+    assert DEMO not in html and "非最新" not in html
+    assert "— vs 上月" in html                                         # October is not loaded: no made-up change
+    # month covered, source and gaps are stated
+    md = markdown(at)
+    assert "捷運進站人次 2026年11月" in md                              # header: data month, not a clock time
+    assert "捷運進站人次：臺北大眾捷運股份有限公司「各站進出量統計」（每月公布，資料至 2026年11月）" in md   # sidebar
+    assert "資料來源：捷運進站人次：臺北大眾捷運股份有限公司「各站進出量統計」" in md                       # footer
+    captions = " ".join(c.value for c in at.caption)
+    assert "已載入 1 個月：2026年11月 ～ 2026年11月" in captions
+    assert "82 個月尚未載入" in captions and "不以估計值填補" in captions
+    assert "沒有分路線，也沒有分時資料" in captions and "轉乘站會計入每一條經過的路線" in captions
+    assert "環狀線" in captions and "可能不完整" in captions
+    # nothing calls the real numbers demo data, and no demo month fills the gaps
+    assert "示範用模擬資料" not in text
+    assert not at.warning
+    assert "捷運進站人次：示範資料" not in " ".join(c.value for c in at.sidebar.caption)
+    mrt_titles = [t for t in chart_titles(at) if "進站人次" in t and "氣溫" not in t]
+    assert len(mrt_titles) >= 7
+    for title in mrt_titles:
+        assert "示範" not in title, title
+    # the one chart that has no real basis still says so
+    assert any("氣溫 vs 進站人次（示範：以公式產生的模擬資料，非實測）" == t for t in chart_titles(at))
+    # a year-over-year rate needs two years: none is invented from one month
+    assert any("才能計算年增率" in i.value for i in at.info)
+    assert not any("年增率" in t for t in chart_titles(at))
+    # top stations: the official November figure for Taipei Main Station
+    top = chart_by_title(at, "2026年11月進站人次前20站")["data"][0]
+    assert dict(zip(top["y"], numbers(top["x"])))["台北車站"] == pytest.approx(4750.196)
+    # an incomplete year is marked as such
+    years = chart_by_title(at, "年度總進站人次")["data"][0]
+    assert years["x"] == ["2026（1個月）"]
+    # per-line chart: lines are not shares of a whole
+    lines = chart_by_title(at, "轉乘站重複計入，不可相加")["data"][0]
+    assert lines["type"] == "bar" and len(lines["y"]) == 6
+
+
+def test_ridership_that_is_behind_schedule_says_so(fake_api, metro_files, monkeypatch):
+    monkeypatch.setattr(pipeline, "now_taipei", lambda: MRT_NOW)
+    pipeline.run_all()
+    # 20 January: the December file should be out, but the source has none
+    monkeypatch.setattr(pipeline, "now_taipei", lambda: datetime(2027, 1, 20, 9, 0))
+    at = run_app()
+    value, html = card(at, "2026年11月捷運總進站人次")
+    assert value == "67.9M" and "非最新，資料至 2026年11月" in html and DEMO not in html
+    assert "捷運進站人次：非最新，資料至 2026年11月" in " ".join(c.value for c in at.sidebar.caption)
+    assert any("非最新，資料至 2026年11月" in t for t in chart_titles(at) if "前20站" in t)
+
+
+def test_ridership_rows_without_the_real_mark_are_shown_as_demo(fake_api, metro_files, monkeypatch):
+    """Review N1 on the page: old code wrote into the table after the upgrade."""
+    monkeypatch.setattr(pipeline, "now_taipei", lambda: MRT_NOW)
+    pipeline.run_all()
+    with pipeline.db() as conn:
+        conn.execute("INSERT INTO mrt_monthly (year,month,station,line,passengers,fetched_at) "
+                     "VALUES (2026,11,'假站','板南線',5000000,'2026-12-25T09:00:00')")
+    at = run_app()
+    value, html = card(at, "2026年11月捷運總進站人次")
+    assert DEMO in html
+    assert "臺北大眾捷運" not in everything(at)
+
+
+def test_live_rows_overwritten_by_old_code_are_shown_as_demo(fake_api, monkeypatch):
+    """Review N1: `main` ran again after the upgrade and added generated rows
+    (no origin mark) while etl_status still says "live"."""
+    pipeline.run_all()
+    later = pipeline._stamp(pipeline.now_taipei() + timedelta(seconds=30))
+    with pipeline.db() as conn:
+        conn.execute("INSERT INTO youbike_snapshot (station_id,station_name,district,lat,lng,total_bikes,"
+                     "available_bikes,available_slots,fetched_at) VALUES ('X1','假站','大安區',25.03,121.54,10,5,5,?)",
+                     (later,))
+        conn.execute("INSERT INTO aqi_snapshot (fetched_at,station,district,aqi,status,pm25,pm10) "
+                     "VALUES (?,'中山','中山區',65,'普通',18.5,32.1)", (later,))
+        assert pipeline._status_row(conn, "youbike")["mode"] == "live"
+    at = run_app()
+    value, html = card(at, "YouBike 可借車輛")
+    assert value == "5" and DEMO in html
+    assert DEMO in card(at, "平均 AQI")[1]
+    assert DEMO not in card(at, "台北當前氣溫")[1]                       # untouched source stays real
+    assert "YouBike 示範資料" in markdown(at) and "AQI 示範資料" in markdown(at)
+
+
+# ── Second review: remaining labels (N2, N7, N8) ─────────────────────────────
+
+def test_aqi_station_count_on_the_fifth_card_has_its_own_label(monkeypatch):
+    """Review N8: YouBike live, AQI demo.  The card's YouBike label must not
+    be what satisfies the check for the AQI number."""
+    serve_fixtures(monkeypatch, {pipeline.AQI_URL: {"records": []}})
+    at = run_app()
+    value, html = card(at, "YouBike 活躍站點")
+    label_line = re.search(r"metric-label'>(.*?)</div>", html, flags=re.S).group(1)
+    aqi_line = re.search(r"metric-delta delta-up'>(.*?)</div>", html, flags=re.S).group(1)
+    assert DEMO not in label_line                                      # YouBike is live
+    assert "AQI 測站" in aqi_line and DEMO in aqi_line                 # the AQI count is demo data
+
+
+def demo_trip(monkeypatch, params_log=None, lat=25.0408, lng=121.5648):
+    """Pipeline sources down (demo data with bikes available), trip lookups served."""
+    pipeline.run_all()
+    with pipeline.db() as conn:
+        conn.execute("UPDATE youbike_snapshot SET available_bikes = 5, available_slots = total_bikes - 5")
+    fake_location(monkeypatch, lat, lng)
+    serve_trip_apis(monkeypatch, [], params_log=params_log)
+    at = locate(run_app())
+    return ok(at.text_input(key="dest_input").set_value("台北101").run())
+
+
+def test_commute_section_and_bike_count_are_labelled_in_demo_mode(monkeypatch):
+    """Review N2 and N8: the YouBike travel time and the bike count in the
+    steps are computed from demo data."""
+    at = demo_trip(monkeypatch)
+    md = markdown(at)
+    header = re.search(r"section-header'>(🧭 通勤時間預測.*?)</div>", md).group(1)
+    assert DEMO in header
+    ok(at.button(key="mode_🚲 YouBike").click().run())
+    assert re.search(r"目前最近站可借 5 輛（示範資料）", markdown(at))
+
+
+def test_location_is_rounded_for_the_bus_lookup_and_map_tiles_are_disclosed(monkeypatch):
+    """Review N7."""
+    log = []
+    at = demo_trip(monkeypatch, params_log=log, lat=25.040849, lng=121.564791)
+    ok(at.button(key="mode_🚌 公車").click().run())
+    filters = [p["$spatialFilter"] for url, p in log if "/Bus/Stop/" in url]
+    assert filters == ["nearby(25.04100, 121.56500, 400)"]              # 3 decimals, about 100 m
+    assert not any("25.0408" in str(p) or "121.5647" in str(p) for _, p in log)
+    assert any("CARTO" in c.value and "IP" in c.value for c in at.caption)
+
+
+def test_rows_and_their_status_are_read_in_one_transaction(fake_api, monkeypatch):
+    """Review N8: without a shared read transaction the label could describe
+    other rows than the ones on screen."""
+    pipeline.run_all()
+    real_conn = pipeline.get_conn
+    logs = []
+
+    def traced():
+        conn = real_conn()
+        log = []
+        conn.set_trace_callback(log.append)
+        logs.append(log)
+        return conn
+
+    monkeypatch.setattr(pipeline, "get_conn", traced)
+    run_app()
+    loads = [log for log in logs if any("FROM etl_status" in s for s in log)
+             and any(t in s for s in log for t in ("mrt_monthly", "youbike_snapshot", "weather_hourly", "aqi_snapshot")
+                     if s.lstrip().upper().startswith("SELECT") or "SELECT *" in s)]
+    loads = [log for log in loads if any("SELECT *" in s for s in log)]
+    assert len(loads) == 4                                             # one per source
+    for log in loads:
+        assert log[0].strip() == "BEGIN", log[:3]
+        rows_at = next(i for i, s in enumerate(log) if "SELECT *" in s)
+        status_at = next(i for i, s in enumerate(log) if "FROM etl_status" in s)
+        assert 0 < rows_at < status_at
+        assert not any(s.strip() in ("COMMIT", "ROLLBACK") for s in log[:status_at])
