@@ -623,6 +623,15 @@ def test_content_in_another_encoding_is_rejected(encoding, prolog):
         ridership.parse_ridership_ods(buffer.getvalue(), 2026, 11)
 
 
+def test_bytes_that_are_not_utf8_are_rejected_even_when_utf8_is_declared():
+    ods = make_ods(2026, 11, {"台北車站": 1})
+    xml = zipfile.ZipFile(io.BytesIO(ods)).read("content.xml").decode("utf-8")
+    buffer = io.BytesIO()
+    zipfile.ZipFile(buffer, "w").writestr("content.xml", xml.encode("big5"))
+    with pytest.raises(ValueError, match="not UTF-8"):
+        ridership.parse_ridership_ods(buffer.getvalue(), 2026, 11)
+
+
 # time budget per run (missed breakage 6)
 
 def test_a_run_stops_downloading_when_its_time_budget_is_used_up(metro_files, monkeypatch):
