@@ -242,6 +242,8 @@ def test_mrt_data_is_generated_once_and_extends_with_the_calendar():
     n = count("mrt_monthly")
     assert pipeline.fetch_mrt_data(datetime(2026, 12, 26)) == "synthetic"
     assert count("mrt_monthly") == n
+    with pipeline.db() as conn:   # the same rows, not a rewrite on every run
+        assert conn.execute("SELECT DISTINCT fetched_at FROM mrt_monthly").fetchall() == [("2026-12-25T00:00:00",)]
     # January: the last completed month is December of the previous year
     assert pipeline.fetch_mrt_data(datetime(2027, 1, 2)) == "synthetic"
     with pipeline.db() as conn:

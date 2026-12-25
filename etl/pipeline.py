@@ -706,12 +706,11 @@ def fetch_mrt_data(now=None, max_months=None):
         if parsed["incomplete"]:
             notes.append("incomplete: " + ", ".join(clean_text(n, 30) for n in parsed["incomplete"]))
         with db() as conn:
-            _delete_unreal(conn, "mrt_monthly")
             conn.execute("DELETE FROM mrt_monthly WHERE year = ? AND month = ?", (year, month))
             conn.executemany(_MRT_INSERT, rows)
             _log_fetch(conn, (year, month), "ok", "; ".join(notes), now=now)
             conn.execute("DELETE FROM mrt_fetch_log WHERE year = 0 AND month = 0")
-            _finish_mrt(conn, now)
+            _finish_mrt(conn, now)  # same transaction: also removes every demo row
         loaded += 1
 
     with db() as conn:
