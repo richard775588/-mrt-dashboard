@@ -1,16 +1,19 @@
 """Official Taipei Metro ridership files: parsing, loading, caching, labels.
 
-tests/fixtures/ridership_202611.ods is the unmodified official file for
-November 2026 (臺北大眾捷運股份有限公司「各站進出量統計」).
+tests/fixtures/ridership_202611.ods is the official file for November 2026
+(臺北大眾捷運股份有限公司「各站進出量統計」).  The two author fields in its
+meta.xml were emptied; the data sheets are unchanged.
 """
+import hashlib
 import io
+import json
 import zipfile
 from datetime import datetime, timedelta
 
 import pytest
 import requests
 
-from conftest import RIDERSHIP_FIXTURE, ridership_fixture
+from conftest import RIDERSHIP_FIXTURE, ridership_fixture, serve_ridership
 from etl import pipeline, ridership
 
 NOW = datetime(2026, 12, 25, 9, 0)
@@ -28,7 +31,8 @@ def make_ods(year, month, stations, skip_days=(), extra_rows="", prolog="", shee
     import calendar
     days = calendar.monthrange(year, month)[1]
     cell = '<table:table-cell office:value-type="float" office:value="{0}"><text:p>{0}</text:p></table:table-cell>'
-    head = "".join(f"<table:table-cell><text:p>{n}</text:p></table:table-cell>" for n in ["車站日期", *stations])
+    from xml.sax.saxutils import escape
+    head = "".join(f"<table:table-cell><text:p>{escape(n)}</text:p></table:table-cell>" for n in ["車站日期", *stations])
     rows = [f"<table:table-row>{head}</table:table-row>"]
     for day in range(1, days + 1):
         if day in skip_days:
@@ -51,6 +55,35 @@ def make_ods(year, month, stations, skip_days=(), extra_rows="", prolog="", shee
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("content.xml", xml)
     return buffer.getvalue()
+
+
+_FIXTURE_ENTRIES = {}
+
+
+def realistic(year, month, scale=1.0, without=(), holes=()):
+    """Stations for make_ods with the real November 2026 volumes spread over
+    the days of ``month``: a complete, plausible month.  ``without`` leaves
+    stations out, ``holes`` gives stations one empty day."""
+    import calendar
+    if not _FIXTURE_ENTRIES:
+        _FIXTURE_ENTRIES.update(ridership.parse_ridership_ods(ridership_fixture(), 2026, 11)["entries"])
+    days = calendar.monthrange(year, month)[1]
+    stations = {}
+    for name, total in _FIXTURE_ENTRIES.items():
+        page_name = pipeline.match_station(name)
+        if page_name in without or page_name not in pipeline.expected_stations(year, month):
+            continue
+        daily = [int(total * scale) // 30] * days
+        if page_name in holes:
+            daily[4] = None
+        stations[name] = daily
+    return stations
+
+
+def month_total(year, month):
+    with pipeline.db() as conn:
+        return conn.execute("SELECT SUM(p) FROM (SELECT station, MAX(passengers) AS p FROM mrt_monthly "
+                            "WHERE year = ? AND month = ? GROUP BY station)", (year, month)).fetchone()[0]
 
 
 def not_found():
@@ -87,8 +120,8 @@ def test_official_file_gives_monthly_totals_per_station():
 
 def test_every_station_of_the_official_file_matches_a_page_station_exactly():
     parsed = ridership.parse_ridership_ods(ridership_fixture(), 2026, 11)
-    rows, unmatched = pipeline.ridership_rows(parsed, "2026-12-25T09:00:00")
-    assert unmatched == []
+    rows, issues = pipeline.ridership_rows(parsed, "2026-12-25T09:00:00")
+    assert issues == {}                                                 # nothing unmatched, incomplete or missing
     assert {r[2] for r in rows} == set(pipeline.STATION_LINES)          # all 120, no extras
     assert len(pipeline.STATION_LINES) == 120
     assert set(pipeline.STATION_COORDS) <= set(pipeline.STATION_LINES)   # map pins use the same names
@@ -109,8 +142,8 @@ def test_unknown_station_columns_are_reported_and_left_out():
     stations = {name: 100 for name in pipeline.STATION_LINES if "板橋" not in name}
     stations.update({"BL板橋": 5, "Y板橋": 6, "新開的站": 7, "台北車站南": 8})
     parsed = ridership.parse_ridership_ods(make_ods(2026, 11, stations), 2026, 11)
-    rows, unmatched = pipeline.ridership_rows(parsed, "x")
-    assert unmatched == ["台北車站南", "新開的站"]
+    rows, issues = pipeline.ridership_rows(parsed, "x")
+    assert issues == {"unmatched": ["台北車站南", "新開的站"]}
     assert not any(r[2] in ("新開的站", "台北車站南") for r in rows)
     assert {r[4] for r in rows if r[2] == "台北車站"} == {3000}             # 30 days × 100, not 3000 + 240
 
@@ -262,18 +295,16 @@ def test_invalid_file_is_not_stored_and_not_retried_for_a_day(monkeypatch):
 
 def test_unmatched_columns_are_recorded_with_the_month(monkeypatch):
     pipeline.init_db()
-    stations = {name: 100 for name in pipeline.STATION_LINES if "板橋" not in name}
-    stations.update({"BL板橋": 5, "Y板橋": 6, "新開的站": 7})
-
-    def serve(url):
-        if url == URL_NOV:
-            return make_ods(2026, 11, stations)
-        raise not_found()
-
-    monkeypatch.setattr(pipeline, "_get_file", serve)
+    stations = realistic(2026, 11)
+    stations["新開的站"] = 7000
+    serve_ridership(monkeypatch, {(2026, 11): make_ods(2026, 11, stations)})
     pipeline.fetch_mrt_data(NOW, max_months=1)
-    assert fetch_log()[(2026, 11)] == ("ok", "unmatched: 新開的站")
+    result, note = fetch_log()[(2026, 11)]
+    assert result == "partial" and json.loads(note) == {"unmatched": ["新開的站"]}
     assert not real_rows("WHERE station = ?", ("新開的站",))
+    with pipeline.db() as conn:
+        assert pipeline.read_mrt_notes(conn) == {
+            (2026, 11): {"unmatched": ["新開的站"], "incomplete": [], "missing": []}}
 
 
 def test_the_download_is_size_limited(monkeypatch):
@@ -326,3 +357,287 @@ def test_ridership_rows_written_by_old_code_count_as_generated(metro_files):
     pipeline.fetch_mrt_data(NOW + timedelta(minutes=5), max_months=0)    # next run, nothing to download
     assert {r[6] for r in real_rows()} == {pipeline.REAL}                # the unmarked row is gone
     assert {(r[0], r[1]) for r in real_rows()} == {(2026, 11)}
+
+
+# ── third review ─────────────────────────────────────────────────────────────
+
+def test_fixture_is_the_official_data_with_only_the_author_removed():
+    """L7: the committed copy names nobody; its numbers are the published ones."""
+    archive = zipfile.ZipFile(io.BytesIO(ridership_fixture()))
+    meta = archive.read("meta.xml").decode("utf-8")
+    assert "<meta:initial-creator></meta:initial-creator>" in meta and "<dc:creator></dc:creator>" in meta
+    # the data sheets are byte for byte those of the file published on 2026-12-10
+    assert hashlib.sha256(archive.read("content.xml")).hexdigest() == (
+        "dab11193979d5d89b9ba7aae374728c8411428e6fd50881348fb28085b497783")
+    # and the values agree with numbers summed independently from the official file
+    entries = ridership.parse_ridership_ods(ridership_fixture(), 2026, 11)["entries"]
+    assert (entries["台北車站"], entries["南港展覽館"], entries["廣慈/奉天宮"]) == (4_750_196, 1_122_699, 233_743)
+    assert sum(entries.values()) == 67_946_914
+
+
+# M2: archives that open but cannot be read
+
+def _rezip(mutate):
+    """The fixture's content.xml stored again (uncompressed), then damaged."""
+    xml = zipfile.ZipFile(io.BytesIO(ridership_fixture())).read("content.xml")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as archive:
+        archive.writestr("content.xml", xml)
+    data = bytearray(buffer.getvalue())
+    mutate(data)
+    return bytes(data)
+
+
+def _corrupt_compressed():
+    data = bytearray(ridership_fixture())
+    info = zipfile.ZipFile(io.BytesIO(bytes(data))).getinfo("content.xml")
+    start = info.header_offset + 30 + len(info.filename) + 200
+    data[start:start + 400] = bytes(range(256)) + bytes(144)
+    return bytes(data)
+
+
+def _wrong_checksum():
+    def mutate(data):
+        data[30 + len("content.xml") + 5000] ^= 0xFF          # one byte of the stored content
+    return _rezip(mutate)
+
+
+def _set_header_field(offset_local, offset_central, value):
+    def mutate(data):
+        central = bytes(data).rfind(b"PK\x01\x02")
+        data[offset_local:offset_local + 2] = value
+        data[central + offset_central:central + offset_central + 2] = value
+    return _rezip(mutate)
+
+
+DAMAGED = {
+    "corrupt compressed data": _corrupt_compressed,
+    "wrong checksum": _wrong_checksum,
+    "encrypted entry": lambda: _set_header_field(6, 8, b"\x01\x00"),        # flag bit 0
+    "unknown compression method": lambda: _set_header_field(8, 10, b"\x63\x00"),
+}
+
+
+@pytest.mark.parametrize("kind", list(DAMAGED))
+def test_damaged_archive_is_a_plain_invalid_file(kind):
+    with pytest.raises(ValueError):
+        ridership.parse_ridership_ods(DAMAGED[kind](), 2026, 11)
+
+
+@pytest.mark.parametrize("kind", list(DAMAGED))
+def test_damaged_file_is_skipped_and_the_other_months_still_load(kind, monkeypatch):
+    """New database, newest file damaged, the month before it fine."""
+    pipeline.init_db()
+    calls = serve_ridership(monkeypatch, {(2026, 11): DAMAGED[kind](),
+                                          (2026, 10): make_ods(2026, 10, realistic(2026, 10))})
+    results = pipeline.run_steps((("mrt", lambda: pipeline.fetch_mrt_data(NOW, max_months=2)),))
+    assert results == {"mrt": "live"}                                   # the step did not end in "error"
+    assert {(r[0], r[1]) for r in real_rows()} == {(2026, 10)}          # October was loaded all the same
+    result, note = fetch_log()[(2026, 11)]
+    assert result == "invalid" and note
+    # the damaged file is not downloaded again on the next runs
+    pipeline.fetch_mrt_data(NOW + timedelta(minutes=5), max_months=2)
+    pipeline.fetch_mrt_data(NOW + timedelta(hours=23), max_months=2)
+    assert calls.count(URL_NOV) == 1
+    pipeline.fetch_mrt_data(NOW + timedelta(hours=25), max_months=2)    # but it is tried again a day later
+    assert calls.count(URL_NOV) == 2
+
+
+def test_new_database_with_only_a_damaged_file_gets_labelled_demo_rows(monkeypatch):
+    pipeline.init_db()
+    calls = serve_ridership(monkeypatch, {(2026, 11): DAMAGED["wrong checksum"]()})
+    assert pipeline.run_steps((("mrt", lambda: pipeline.fetch_mrt_data(NOW, max_months=1)),)) == {"mrt": "synthetic"}
+    assert {r[6] for r in real_rows()} == {pipeline.GENERATED}          # not an empty table
+    assert pipeline.get_status()["mrt"]["mode"] == "synthetic"
+    assert pipeline._needs_run(pipeline.now_taipei()) is True           # (the live sources were not fetched here)
+    with pipeline.db() as conn:
+        assert pipeline._table_count(conn, "mrt_monthly") > 0           # so page reruns do not rerun the pipeline for it
+    assert len(calls) == 1
+
+
+def test_any_unexpected_parser_error_is_recorded_and_the_status_is_settled(metro_files, monkeypatch):
+    """Whatever a file makes the parser raise, it is that file which is bad."""
+    pipeline.init_db()
+    pipeline.fetch_mrt_data(NOW, max_months=1)
+    before = real_rows()
+
+    def explode(data, year, month):
+        raise RuntimeError("something nobody thought of")
+
+    monkeypatch.setattr(pipeline, "parse_ridership_ods", explode)
+    serve_ridership(monkeypatch, {(2026, 10): b"whatever"})
+    assert pipeline.fetch_mrt_data(NOW + timedelta(hours=7), max_months=30) == "live"
+    assert fetch_log()[(2026, 10)] == ("invalid", "RuntimeError: something nobody thought of")
+    assert real_rows() == before                                        # stored months untouched
+
+
+def test_status_is_settled_even_when_the_loading_itself_fails(monkeypatch):
+    pipeline.init_db()
+    monkeypatch.setattr(pipeline, "_ridership_todo", lambda conn, now: 1 / 0)
+    assert pipeline.fetch_mrt_data(NOW) == "synthetic"
+    status = pipeline.get_status()["mrt"]
+    assert status["mode"] == "synthetic" and "ZeroDivisionError" in status["detail"]
+    assert {r[6] for r in real_rows()} == {pipeline.GENERATED}
+
+
+# M3: stations missing from a file
+
+def test_month_with_incomplete_stations_is_stored_as_partial_and_says_which(monkeypatch):
+    pipeline.init_db()
+    holes = ("台北車站", "西門", "市政府")
+    serve_ridership(monkeypatch, {(2026, 11): make_ods(2026, 11, realistic(2026, 11, holes=holes))})
+    assert pipeline.fetch_mrt_data(NOW, max_months=1) == "live"
+    result, note = fetch_log()[(2026, 11)]
+    assert result == "partial"
+    assert json.loads(note) == {"incomplete": ["台北車站", "市政府", "西門"]}
+    assert not real_rows("WHERE station IN (?,?,?)", holes)             # not stored as a partial sum
+    with pipeline.db() as conn:
+        assert pipeline.read_mrt_notes(conn)[(2026, 11)]["incomplete"] == ["台北車站", "市政府", "西門"]
+
+
+def test_station_without_a_column_is_reported_as_missing(monkeypatch):
+    pipeline.init_db()
+    serve_ridership(monkeypatch, {(2026, 11): make_ods(2026, 11, realistic(2026, 11, without=("淡水", "新店")))})
+    pipeline.fetch_mrt_data(NOW, max_months=1)
+    result, note = fetch_log()[(2026, 11)]
+    assert result == "partial" and json.loads(note) == {"missing": ["新店", "淡水"]}
+
+
+def test_station_that_had_not_opened_yet_is_not_missing():
+    assert "廣慈/奉天宮" not in pipeline.expected_stations(2026, 7)
+    assert "廣慈/奉天宮" in pipeline.expected_stations(2026, 8)
+    assert len(pipeline.expected_stations(2020, 1)) == 119 and len(pipeline.expected_stations(2026, 11)) == 120
+    parsed = ridership.parse_ridership_ods(make_ods(2026, 7, realistic(2026, 7)), 2026, 7)
+    assert "廣慈/奉天宮" not in parsed["entries"]
+    assert pipeline.ridership_rows(parsed, "x")[1] == {}
+
+
+def test_file_with_far_too_few_stations_is_refused(monkeypatch):
+    """73 of 120 stations is not a month with a few gaps: nothing is stored."""
+    pipeline.init_db()
+    full = realistic(2026, 11)
+    serve_ridership(monkeypatch, {(2026, 11): make_ods(2026, 11, dict(list(full.items())[:73]))})
+    assert pipeline.fetch_mrt_data(NOW, max_months=1) == "synthetic"
+    result, note = fetch_log()[(2026, 11)]
+    assert result == "invalid" and "only 73 of 120" in note
+
+
+def test_partial_month_is_downloaded_again_later_and_replaced_when_corrected(monkeypatch):
+    pipeline.init_db()
+    files = {(2026, 11): make_ods(2026, 11, realistic(2026, 11, holes=("台北車站",)))}
+    calls = serve_ridership(monkeypatch, files)
+    pipeline.fetch_mrt_data(NOW, max_months=1)
+    low = month_total(2026, 11)
+    pipeline.fetch_mrt_data(NOW + timedelta(days=2), max_months=1)
+    assert calls.count(URL_NOV) == 1                                    # not before three days
+
+    # the retry fails: the stored rows and the note about them stay
+    files[(2026, 11)] = b"<html>maintenance</html>"
+    pipeline.fetch_mrt_data(NOW + timedelta(days=4), max_months=1)
+    assert real_rows("WHERE station = '西門'")                           # still there
+    assert calls.count(URL_NOV) == 2
+    assert month_total(2026, 11) == low and fetch_log()[(2026, 11)][0] == "partial"
+
+    # the source publishes a corrected file: the month becomes complete
+    files[(2026, 11)] = ridership_fixture()
+    pipeline.fetch_mrt_data(NOW + timedelta(days=8), max_months=3)      # (by now December is also asked for)
+    assert calls.count(URL_NOV) == 3
+    assert fetch_log()[(2026, 11)] == ("ok", "")
+    assert month_total(2026, 11) == 67_946_914 > low
+    pipeline.fetch_mrt_data(NOW + timedelta(days=30), max_months=3)
+    assert calls.count(URL_NOV) == 3                                    # complete: never again
+
+
+# L2: well-formed but absurd numbers
+
+@pytest.mark.parametrize("label, stations, message", [
+    ("all zeros", lambda: {n: 0 for n in realistic(2026, 11)}, "not plausible"),
+    ("ten times too high", lambda: realistic(2026, 11, scale=10), "not plausible"),
+])
+def test_absurd_system_totals_are_refused(label, stations, message, monkeypatch):
+    pipeline.init_db()
+    serve_ridership(monkeypatch, {(2026, 11): make_ods(2026, 11, stations())})
+    assert pipeline.fetch_mrt_data(NOW, max_months=1) == "synthetic"
+    result, note = fetch_log()[(2026, 11)]
+    assert result == "invalid" and message in note
+
+
+def test_absurd_count_at_one_station_leaves_that_station_out(monkeypatch):
+    pipeline.init_db()
+    stations = realistic(2026, 11)
+    stations["松山機場"][0] = 4_900_000
+    serve_ridership(monkeypatch, {(2026, 11): make_ods(2026, 11, stations)})
+    pipeline.fetch_mrt_data(NOW, max_months=1)
+    result, note = fetch_log()[(2026, 11)]
+    assert result == "partial" and json.loads(note) == {"incomplete": ["松山機場"]}
+
+
+def test_total_far_from_the_neighbouring_month_is_refused_but_june_2021_is_not(metro_files, monkeypatch):
+    """The limits are wide: June 2021 really had 0.39 of May's entries."""
+    pipeline.init_db()
+    pipeline.fetch_mrt_data(NOW, max_months=1)                           # November: 67.9 M
+    files = {(2026, 10): make_ods(2026, 10, realistic(2026, 10, scale=0.15))}
+    serve_ridership(monkeypatch, files)
+    pipeline.fetch_mrt_data(NOW + timedelta(hours=7), max_months=2)
+    result, note = fetch_log()[(2026, 10)]
+    assert result == "invalid" and "times that of 2026-11" in note
+
+    files[(2026, 10)] = make_ods(2026, 10, realistic(2026, 10, scale=0.3))   # a lockdown-sized drop
+    pipeline.fetch_mrt_data(NOW + timedelta(hours=32), max_months=2)
+    assert fetch_log()[(2026, 10)] == ("ok", "")
+    with pipeline.db() as conn:                                          # the real extremes pass the absolute limits
+        pipeline._check_ridership_total(conn, 2021, 6, 30, 13_117_618)
+        pipeline._check_ridership_total(conn, 2024, 12, 31, 70_325_791)
+
+
+def test_row_with_more_cells_than_the_header_is_rejected():
+    """A repeated cell shifts every later count to the wrong station."""
+    ods = make_ods(2026, 11, {"台北車站": 1, "中山": 2})
+    xml = zipfile.ZipFile(io.BytesIO(ods)).read("content.xml").decode("utf-8")
+    cell = '<table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell>'
+    shifted = xml.replace(cell, cell.replace(">", ' table:number-columns-repeated="2">', 1), 1)
+    assert shifted != xml
+    buffer = io.BytesIO()
+    zipfile.ZipFile(buffer, "w").writestr("content.xml", shifted)
+    with pytest.raises(ValueError, match="more cells than the header"):
+        ridership.parse_ridership_ods(buffer.getvalue(), 2026, 11)
+
+
+# L5: only UTF-8
+
+@pytest.mark.parametrize("encoding, prolog", [
+    ("utf-16", '<!DOCTYPE x [<!ENTITY a "b">]>'),      # the bypass: the byte check did not see the DTD
+    ("utf-16", ""),
+    ("utf-16-le", ""),                                  # no byte order mark
+    ("latin-1", ""),
+])
+def test_content_in_another_encoding_is_rejected(encoding, prolog):
+    ods = make_ods(2026, 11, {"台北車站": 1})
+    xml = zipfile.ZipFile(io.BytesIO(ods)).read("content.xml").decode("utf-8")
+    xml = xml.replace('encoding="UTF-8"?>', f'encoding="{encoding.upper()}"?>{prolog}')
+    if encoding == "latin-1":
+        xml = xml.replace("台北車站", "Taipei").replace("進站資料", "in").replace("出站資料", "out").replace("車站日期", "d")
+    buffer = io.BytesIO()
+    zipfile.ZipFile(buffer, "w").writestr("content.xml", xml.encode(encoding))
+    with pytest.raises(ValueError, match="not UTF-8"):
+        ridership.parse_ridership_ods(buffer.getvalue(), 2026, 11)
+
+
+# time budget per run (missed breakage 6)
+
+def test_a_run_stops_downloading_when_its_time_budget_is_used_up(metro_files, monkeypatch):
+    import time
+    pipeline.init_db()
+    answer = pipeline._get_file
+
+    def slow(url):
+        time.sleep(0.05)
+        return answer(url)
+
+    monkeypatch.setattr(pipeline, "_get_file", slow)
+    monkeypatch.setattr(pipeline, "MRT_RUN_BUDGET", 0.02)                # used up by the first download
+    pipeline.fetch_mrt_data(NOW)
+    assert len(metro_files) == 1
+    monkeypatch.setattr(pipeline, "MRT_RUN_BUDGET", 45)
+    pipeline.fetch_mrt_data(NOW + timedelta(minutes=5))
+    assert len(metro_files) == 1 + pipeline.MRT_MONTHS_PER_RUN

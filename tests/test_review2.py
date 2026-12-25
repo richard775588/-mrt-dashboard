@@ -194,9 +194,11 @@ def test_youbike_data_time_edge_cases():
     now = pipeline.now_taipei().replace(microsecond=0)
     assert pipeline.youbike_data_time([{"sno": "1"}]) is None            # no time in the feed
     assert pipeline.youbike_data_time({"unexpected": "shape"}) is None
+    # the median of the readable times, not the newest
     assert pipeline.youbike_data_time(
-        [{"updateTime": "2026-12-25 01:30:52"}, {"updateTime": "garbage"}, {"updateTime": "2026-12-25 01:28:00"}]
-    ).isoformat() == "2026-12-25T01:30:52"
+        [{"updateTime": "2026-12-25 01:30:52"}, {"updateTime": "garbage"}, {"updateTime": "2026-12-25 01:28:00"},
+         {"updateTime": "2026-12-25 01:29:00"}]
+    ).isoformat() == "2026-12-25T01:29:00"
     # a clock ahead of ours never dates the data in the future
     pipeline.init_db()
     with pipeline.db() as conn:
@@ -224,3 +226,59 @@ def test_upgrade_takes_the_write_lock_before_it_looks(monkeypatch):
     commit = statements.index("COMMIT")
     assert lock < check < cleanup < commit
     assert statements.count("BEGIN IMMEDIATE") == 1 and statements.count("COMMIT") == 1
+
+
+def test_one_fresh_record_does_not_make_a_frozen_feed_live(monkeypatch):
+    """Third review L6: every station a day old except one."""
+    pipeline.init_db()
+    feed = load_fixture("youbike_immediate.json")
+    now = pipeline.now_taipei().replace(microsecond=0)
+    records = [r for r in feed if isinstance(r, dict)]
+    for record in records[1:]:
+        record["updateTime"] = record["srcUpdateTime"] = f"{now - timedelta(days=1):%Y-%m-%d %H:%M:%S}"
+    records[0]["updateTime"] = f"{now:%Y-%m-%d %H:%M:%S}"
+    serve(monkeypatch, {pipeline.YOUBIKE_URL: feed})
+    assert pipeline.fetch_youbike() == "live"
+    state = pipeline.source_state(pipeline.get_status()["youbike"])
+    assert state == {"kind": "stale", "as_of": now - timedelta(days=1)}
+
+
+def test_abandoned_request_stops_reading_at_the_deadline():
+    """The caller gives up at the deadline (N3).  The worker thread must not
+    keep reading a slow body for as long as the server likes to send it."""
+    port = []
+
+    def server():
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port.append(srv.getsockname()[1])
+        conn, _ = srv.accept()
+        conn.recv(65536)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n[")
+        end = time.time() + 8
+        try:
+            while time.time() < end:
+                conn.sendall(b" ")
+                time.sleep(0.2)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+            srv.close()
+
+    threading.Thread(target=server, daemon=True).start()
+    while not port:
+        time.sleep(0.01)
+    before = set(threading.enumerate())                  # workers of earlier tests may still be winding down
+
+    def mine():
+        return [t for t in threading.enumerate()
+                if t.name == "taipei-pulse-http" and t.is_alive() and t not in before]
+
+    with pytest.raises(requests.Timeout):
+        pipeline.get_json(f"http://127.0.0.1:{port[0]}/", timeout=(2, 2), total_timeout=1.0)
+    deadline = time.time() + 2.5
+    while time.time() < deadline and mine():
+        time.sleep(0.05)
+    assert not mine()                                    # the server would have kept it busy for 8 s

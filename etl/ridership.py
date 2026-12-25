@@ -17,6 +17,7 @@ offline).  Downloading, caching and storing live in etl/pipeline.py.
 
 import calendar
 import io
+import re
 import zipfile
 from datetime import date
 from xml.etree import ElementTree
@@ -28,7 +29,7 @@ RIDERSHIP_ATTRIBUTION = "臺北大眾捷運股份有限公司「各站進出量�
 MAX_ODS_BYTES = 2_000_000       # a real file is about 80 KB
 MAX_CONTENT_BYTES = 20_000_000  # content.xml of a real file is about 1 MB
 MAX_COLUMNS = 400
-MAX_DAILY_COUNT = 5_000_000     # per station and day; the busiest is under 400,000
+MAX_DAILY_COUNT = 1_000_000     # per station and day; the busiest station averages 164,000
 
 ENTRY_SHEET = "進站資料"
 EXIT_SHEET = "出站資料"
@@ -37,6 +38,7 @@ _TABLE_NS = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
 _OFFICE_NS = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
 _T = "{%s}" % _TABLE_NS
 _O = "{%s}" % _OFFICE_NS
+_ENCODING = re.compile(rb"""encoding\s*=\s*["']([A-Za-z0-9._-]+)["']""")
 
 
 def ridership_url(year, month):
@@ -53,10 +55,27 @@ def _content_xml(data):
         raise ValueError("not an OpenDocument spreadsheet") from None
     if info.file_size > MAX_CONTENT_BYTES:
         raise ValueError("ridership file content too large")
-    with archive.open(info) as f:
-        xml = f.read(MAX_CONTENT_BYTES + 1)
+    try:
+        with archive.open(info) as f:
+            xml = f.read(MAX_CONTENT_BYTES + 1)
+    except Exception as e:
+        # Damaged compressed data (zlib.error), a wrong checksum (BadZipFile),
+        # an encrypted entry (RuntimeError), an unknown compression method
+        # (NotImplementedError), a cut-off entry (EOFError)...: all of them
+        # mean "this file is unusable", which callers handle as ValueError.
+        raise ValueError(f"ridership file cannot be unpacked ({type(e).__name__})") from None
     if len(xml) > MAX_CONTENT_BYTES:
         raise ValueError("ridership file content too large")
+    # Only UTF-8 is accepted (what the official files use), so that the byte
+    # checks below cannot be sidestepped by another encoding such as UTF-16.
+    declared = _ENCODING.search(xml[:200])
+    if xml[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in xml[:200] or (
+            declared and declared.group(1).lower() not in (b"utf-8", b"utf8")):
+        raise ValueError("ridership file is not UTF-8")
+    try:
+        xml.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("ridership file is not UTF-8") from None
     # A spreadsheet has no use for a DTD; refusing one rules out entity tricks.
     if b"<!DOCTYPE" in xml or b"<!ENTITY" in xml:
         raise ValueError("ridership file contains a DTD")
@@ -125,6 +144,9 @@ def _parse_sheet(table, year, month):
             raise ValueError(f"ridership file holds {day:%Y-%m}, expected {year}-{month:02d}")
         if day.day in per_day:
             raise ValueError(f"ridership file repeats {day}")
+        if len(row) > len(rows[0]):
+            # e.g. a repeated cell: every count after it would land on the wrong station
+            raise ValueError(f"ridership row for {day} has more cells than the header")
         per_day[day.day] = row[1:]
     if set(per_day) != set(range(1, days_in_month + 1)):
         raise ValueError(f"ridership file covers {len(per_day)} of {days_in_month} days")

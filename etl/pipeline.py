@@ -471,6 +471,15 @@ for _line, _stations in MRT_STATIONS.items():
     for _station in _stations:
         STATION_LINES.setdefault(_station, []).append(_line)
 
+# First month with a column in the ridership files, for stations that opened
+# after MRT_START.  Before that month the station is not expected.
+STATION_SINCE = {"廣慈/奉天宮": (2026, 8)}
+
+
+def expected_stations(year, month):
+    """Stations a ridership file for that month must contain."""
+    return {s for s in STATION_LINES if STATION_SINCE.get(s, (0, 0)) <= (year, month)}
+
 # Ridership file column → station name on the page.  Only these two differ:
 # the files mark the two separate 板橋 stations with their line code
 # (BL07 on 板南線, Y16 on 環狀線; they have separate gates).
@@ -513,10 +522,16 @@ MRT_PUBLISH_DAY = 15        # the file for a month is out by this day of the nex
 # A file that was not usable is asked for again only after this long.
 MRT_RETRY = {
     "not_published": timedelta(hours=6),   # 404: usually the newest month
-    "invalid": timedelta(hours=24),        # downloaded but failed validation
+    "invalid": timedelta(hours=24),        # downloaded but unreadable or failed validation
+    "partial": timedelta(days=3),          # stored, but stations are missing: maybe corrected later
 }
 MRT_OUTAGE_PAUSE = timedelta(minutes=30)   # after a network error
-MRT_MIN_MATCHED = 0.5       # share of the page's stations a file must contain
+MRT_MIN_MATCHED = 0.9       # share of the expected stations a file must hold complete
+MRT_MAX_NOTED = 20          # unknown columns named per month in the fetch log
+# Sanity limits for a month's system total.  Real values since 2020: 437,000
+# (June 2021) to 2,270,000 entries per day; month-to-month factor 0.39 to 1.65.
+MRT_DAILY_TOTAL_RANGE = (100_000, 8_000_000)
+MRT_MAX_MONTH_RATIO = 5     # against the nearest stored month within two months
 _OUTAGE_KEY = (0, 0)        # row in mrt_fetch_log that records the last outage
 
 _MRT_INSERT = ("INSERT INTO mrt_monthly "
@@ -579,11 +594,18 @@ def match_station(file_name):
 
 
 def ridership_rows(parsed, fetched_at):
-    """(mrt_monthly rows, unmatched file columns) for one parsed file.
+    """(mrt_monthly rows, issues) for one parsed file.
 
     ``passengers`` is the month's entries.  One row per line the station is
     on, each with the station's full count.
+
+    ``issues`` says what the stored month lacks, so that a lower total is
+    never silent: {"unmatched": file columns that are no page station,
+    "incomplete": stations with a missing or impossible day, "missing":
+    expected stations without a column}.  Empty when the month is complete.
+    A file with under MRT_MIN_MATCHED of the expected stations is refused.
     """
+    year, month = parsed["year"], parsed["month"]
     rows, unmatched, seen = [], [], set()
     for name, entries in parsed["entries"].items():
         station = match_station(name)
@@ -594,11 +616,46 @@ def ridership_rows(parsed, fetched_at):
             raise ValueError(f"two columns of the ridership file map to {station}")
         seen.add(station)
         for line in STATION_LINES[station]:
-            rows.append((parsed["year"], parsed["month"], station, line,
+            rows.append((year, month, station, line,
                          entries, parsed["exits"].get(name), fetched_at, REAL))
-    if len(seen) < len(STATION_LINES) * MRT_MIN_MATCHED:
-        raise ValueError(f"only {len(seen)} of {len(STATION_LINES)} stations found in the ridership file")
-    return rows, sorted(unmatched)
+    incomplete = set()
+    for name in parsed["incomplete"]:
+        station = match_station(name)
+        if station is None:
+            unmatched.append(clean_text(name, 30))
+        else:
+            incomplete.add(station)
+    expected = expected_stations(year, month)
+    if len(seen & expected) < len(expected) * MRT_MIN_MATCHED:
+        raise ValueError(f"only {len(seen & expected)} of {len(expected)} stations are complete in the ridership file")
+    issues = {
+        "unmatched": sorted(set(unmatched))[:MRT_MAX_NOTED],
+        "incomplete": sorted(incomplete - seen),
+        "missing": sorted(expected - seen - incomplete),
+    }
+    return rows, {kind: names for kind, names in issues.items() if names}
+
+
+def _check_ridership_total(conn, year, month, days, total):
+    """Refuse a file whose system total cannot be right (all zeros, every
+    value ten times too high).  The limits are wide on purpose: June 2021
+    (level 3 alert) really had 13.1 million entries, 0.39 of May."""
+    low, high = MRT_DAILY_TOTAL_RANGE
+    if not low <= total / days <= high:
+        raise ValueError(f"system total of {total:,} entries in {days} days is not plausible")
+    index = year * 12 + month
+    near = conn.execute(
+        "SELECT year, month, SUM(p) FROM ("
+        "  SELECT year, month, station, MAX(passengers) AS p FROM mrt_monthly"
+        "  WHERE origin = ? AND year * 12 + month != ? AND ABS(year * 12 + month - ?) <= 2"
+        "  GROUP BY year, month, station) "
+        "GROUP BY year, month ORDER BY ABS(year * 12 + month - ?), year * 12 + month LIMIT 1",
+        (REAL, index, index, index)).fetchone()
+    if near and near[2]:
+        ratio = total / near[2]
+        if not 1 / MRT_MAX_MONTH_RATIO <= ratio <= MRT_MAX_MONTH_RATIO:
+            raise ValueError(f"system total of {total:,} entries is {ratio:.2f} times that of "
+                             f"{near[0]}-{near[1]:02d}; not plausible")
 
 
 def _real_months(conn):
@@ -609,12 +666,43 @@ def _real_months(conn):
 def _log_fetch(conn, ym, result, note="", now=None):
     conn.execute(
         "INSERT OR REPLACE INTO mrt_fetch_log (year, month, attempted_at, result, note) VALUES (?,?,?,?,?)",
-        (ym[0], ym[1], _stamp(now), result, clean_text(note, 300)))
+        (ym[0], ym[1], _stamp(now), result, note if result == "partial" else clean_text(note, 300)))
+
+
+def _log_failure(ym, result, note, stored, now):
+    """Record a file that could not be used.  For a month that is already
+    stored (a retry of a partial month) only the time is updated: its rows
+    and the note about what they lack stay as they are."""
+    with db() as conn:
+        if ym in stored:
+            conn.execute("UPDATE mrt_fetch_log SET attempted_at = ? WHERE year = ? AND month = ?",
+                         (_stamp(now), ym[0], ym[1]))
+        else:
+            _log_fetch(conn, ym, result, note, now=now)
+
+
+def read_mrt_notes(conn):
+    """{(year, month): issues} for the stored months that lack stations
+    (see ridership_rows)."""
+    notes = {}
+    for year, month, note in conn.execute(
+            "SELECT year, month, note FROM mrt_fetch_log WHERE result = 'partial' ORDER BY year, month"):
+        try:
+            issues = json.loads(note)
+        except (TypeError, ValueError):
+            issues = None
+        if not isinstance(issues, dict):
+            issues = {}
+        notes[(year, month)] = {
+            kind: [clean_text(n, 30) for n in issues.get(kind, []) if isinstance(n, str)]
+            for kind in ("unmatched", "incomplete", "missing")}
+    return notes
 
 
 def _ridership_todo(conn, now):
-    """Months to download now, newest first: wanted, not stored, and not
-    recently found missing or invalid.  Empty during the pause after an outage."""
+    """Months to download now, newest first: wanted and either not stored or
+    stored with stations missing, and not asked for recently (MRT_RETRY).
+    Empty during the pause after an outage."""
     have = set(_real_months(conn))
     log = {(r[0], r[1]): (_parse_stamp(r[2]), r[3]) for r in conn.execute(
         "SELECT year, month, attempted_at, result FROM mrt_fetch_log")}
@@ -623,9 +711,9 @@ def _ridership_todo(conn, now):
         return []
     todo = []
     for ym in reversed(_months(MRT_START, last_completed_month(now))):
-        if ym in have:
-            continue
         at, result = log.get(ym, (None, None))
+        if ym in have and result != "partial":
+            continue
         wait = MRT_RETRY.get(result)
         if at is not None and wait is not None and timedelta(0) <= now - at < wait:
             continue
@@ -657,61 +745,80 @@ def _finish_mrt(conn, now, problem=""):
     return "synthetic"
 
 
+def _load_ridership_month(ym, data, stored, now):
+    """Validate and store one downloaded file.  Returns True when stored;
+    otherwise the reason is recorded and the month is retried later."""
+    year, month = ym
+    try:
+        parsed = parse_ridership_ods(data, year, month)
+        rows, issues = ridership_rows(parsed, _stamp(now))
+        total = sum({row[2]: row[4] for row in rows}.values())  # each station once
+        with db() as conn:
+            _check_ridership_total(conn, year, month, parsed["days"], total)
+    except sqlite3.Error:
+        raise
+    except Exception as e:
+        # ValueError: failed validation.  Anything else: a file this code
+        # cannot read at all.  Either way it is this one file that is bad;
+        # the other months must still load.
+        reason = str(e) if isinstance(e, ValueError) else f"{type(e).__name__}: {e}"
+        _log_failure(ym, "invalid", reason, stored, now)
+        print(f"[MRT] {year}-{month:02d} rejected: {clean_text(reason, 120)}")
+        return False
+    with db() as conn:
+        conn.execute("DELETE FROM mrt_monthly WHERE year = ? AND month = ?", (year, month))
+        conn.executemany(_MRT_INSERT, rows)
+        if issues:
+            _log_fetch(conn, ym, "partial", json.dumps(issues, ensure_ascii=False), now=now)
+        else:
+            _log_fetch(conn, ym, "ok", now=now)
+        conn.execute("DELETE FROM mrt_fetch_log WHERE year = 0 AND month = 0")
+        _finish_mrt(conn, now)  # same transaction: also removes every demo row
+    return True
+
+
 def fetch_mrt_data(now=None, max_months=None):
     """Load the official monthly station ridership files that are missing.
 
     Each month is downloaded once and kept; a run fetches at most
     ``max_months`` files, newest first, so a new database is filled over a
-    few runs.  A month whose file is missing or fails validation is left out
-    (and shown as a gap), and retried later.  If nothing real has ever been
-    loaded, labelled demo rows are generated; they are removed as soon as the
-    first real month is stored.  Returns the resulting mode
-    ("live", "stale" or "synthetic").
+    few runs.  A month whose file is missing, unreadable or fails validation
+    is left out (and shown as a gap), and retried later; it never stops the
+    other months.  A month stored without some of its stations is marked
+    "partial", listed on the page and downloaded again later in case the
+    file was corrected.  If nothing real has ever been loaded, labelled demo
+    rows are generated; they are removed as soon as the first real month is
+    stored.  Whatever happens, the status is settled at the end.  Returns the
+    resulting mode ("live", "stale" or "synthetic").
     """
     now = now or now_taipei()
     limit = MRT_MONTHS_PER_RUN if max_months is None else max_months
-    with db() as conn:
-        todo = _ridership_todo(conn, now)[:limit]
-
     problem, loaded = "", 0
-    started = time.monotonic()
-    for index, (year, month) in enumerate(todo):
-        if time.monotonic() - started > MRT_RUN_BUDGET:
-            break
-        if index:
-            time.sleep(MRT_PAUSE)
-        try:
-            data = _get_file(ridership_url(year, month))
-        except Exception as e:
-            response = getattr(e, "response", None)
-            if isinstance(e, requests.HTTPError) and getattr(response, "status_code", None) == 404:
-                with db() as conn:
-                    _log_fetch(conn, (year, month), "not_published", now=now)
-                continue
-            problem = f"download failed: {_safe_error(e)}"
-            with db() as conn:
-                _log_fetch(conn, _OUTAGE_KEY, "error", problem, now=now)
-            break  # the site is unreachable: do not try the other months now
-        try:
-            parsed = parse_ridership_ods(data, year, month)
-            rows, unmatched = ridership_rows(parsed, _stamp(now))
-        except ValueError as e:
-            with db() as conn:
-                _log_fetch(conn, (year, month), "invalid", str(e), now=now)
-            print(f"[MRT] {year}-{month:02d} rejected: {e}")
-            continue
-        notes = []
-        if unmatched:
-            notes.append("unmatched: " + ", ".join(unmatched))
-        if parsed["incomplete"]:
-            notes.append("incomplete: " + ", ".join(clean_text(n, 30) for n in parsed["incomplete"]))
+    try:
         with db() as conn:
-            conn.execute("DELETE FROM mrt_monthly WHERE year = ? AND month = ?", (year, month))
-            conn.executemany(_MRT_INSERT, rows)
-            _log_fetch(conn, (year, month), "ok", "; ".join(notes), now=now)
-            conn.execute("DELETE FROM mrt_fetch_log WHERE year = 0 AND month = 0")
-            _finish_mrt(conn, now)  # same transaction: also removes every demo row
-        loaded += 1
+            todo = _ridership_todo(conn, now)[:limit]
+            stored = set(_real_months(conn))
+        started = time.monotonic()
+        for index, (year, month) in enumerate(todo):
+            if time.monotonic() - started > MRT_RUN_BUDGET:
+                break
+            if index:
+                time.sleep(MRT_PAUSE)
+            try:
+                data = _get_file(ridership_url(year, month))
+            except Exception as e:
+                response = getattr(e, "response", None)
+                if isinstance(e, requests.HTTPError) and getattr(response, "status_code", None) == 404:
+                    _log_failure((year, month), "not_published", "", stored, now)
+                    continue
+                problem = f"download failed: {_safe_error(e)}"
+                with db() as conn:
+                    _log_fetch(conn, _OUTAGE_KEY, "error", problem, now=now)
+                break  # the site is unreachable: do not try the other months now
+            if _load_ridership_month((year, month), data, stored, now):
+                loaded += 1
+    except Exception as e:  # e.g. the database is busy: still settle the status below
+        problem = problem or f"ridership loading stopped: {_safe_error(e)}"
 
     with db() as conn:
         if not problem:
@@ -860,23 +967,25 @@ def _store_snapshot(source, table, insert_sql, rows, fetched_at, unit, as_of=Non
 
 
 def youbike_data_time(payload):
-    """Newest ``updateTime`` in the feed (Taipei time), or None.
+    """Median ``updateTime`` of the feed's records (Taipei time), or None.
 
     The feed can keep answering with the same old numbers; the time of the
-    request then says nothing about how old the numbers are.
+    request then says nothing about how old the numbers are.  The median,
+    not the newest: one fresh record must not make a frozen feed look live.
     """
     if isinstance(payload, dict):
         payload = payload.get("data") or payload.get("retVal") or []
         if isinstance(payload, dict):
             payload = list(payload.values())
-    newest = None
+    stamps = []
     for record in payload if isinstance(payload, list) else []:
         if not isinstance(record, dict):
             continue
         stamp = _parse_stamp(str(_first(record, "updateTime", "mday") or "").strip().replace("/", "-"))
-        if stamp is not None and stamp.tzinfo is None and (newest is None or stamp > newest):
-            newest = stamp
-    return newest
+        if stamp is not None and stamp.tzinfo is None:
+            stamps.append(stamp)
+    stamps.sort()
+    return stamps[(len(stamps) - 1) // 2] if stamps else None
 
 
 def fetch_youbike():
