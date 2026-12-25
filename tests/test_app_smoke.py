@@ -7,9 +7,10 @@ from datetime import datetime, timedelta
 import pytest
 import requests
 
-from conftest import FIXTURE_FILES, json_response, load_fixture
+from conftest import FIXTURE_FILES, json_response, load_fixture, ridership_fixture, serve_ridership
 from etl import pipeline, scheduler
 from test_database import make_main_branch_db
+from test_ridership import DAMAGED, make_ods, realistic
 
 pytest.importorskip("streamlit.testing.v1")
 import streamlit as st  # noqa: E402
@@ -495,12 +496,16 @@ def chart_by_title(at, part):
 
 
 def numbers(values):
-    """Plotly sends NumPy arrays as base64; plain lists stay lists."""
+    """Plotly sends NumPy arrays as base64; plain lists stay lists.
+    A 2-D array (heat map) comes back flattened."""
     if isinstance(values, dict) and "bdata" in values:
         import base64
         import numpy as np
         return np.frombuffer(base64.b64decode(values["bdata"]), dtype=values["dtype"]).tolist()
-    return list(values)
+    values = list(values)
+    if values and isinstance(values[0], (list, tuple)):
+        return [v for row in values for v in row]
+    return values
 
 
 def test_real_ridership_is_shown_with_its_month_and_source(fake_api, metro_files, monkeypatch):
@@ -508,7 +513,7 @@ def test_real_ridership_is_shown_with_its_month_and_source(fake_api, metro_files
     at = run_app()
     text = everything(at)
     # the KPI is the official total with every station counted once
-    # (67,946,914 entries; summing the per-line rows would give about 84 M)
+    # (67,946,914 entries; summing the per-line rows would give 88,032,755)
     value, html = card(at, "2026年11月捷運總進站人次")
     assert value == "67.9M"
     assert DEMO not in html and "非最新" not in html
@@ -666,3 +671,140 @@ def test_rows_and_their_status_are_read_in_one_transaction(fake_api, monkeypatch
         status_at = next(i for i, s in enumerate(log) if "FROM etl_status" in s)
         assert 0 < rows_at < status_at
         assert not any(s.strip() in ("COMMIT", "ROLLBACK") for s in log[:status_at])
+
+
+# ── Third review ─────────────────────────────────────────────────────────────
+
+NOV_TOTAL = 67.946914          # million entries in the official file, every station once
+
+
+def test_every_chart_total_counts_each_station_once(fake_api, metro_files, monkeypatch):
+    """L4: the ranking, year totals, heat map and seasonal chart, not only the KPI.
+    Counting an interchange station once per line would give 88.0 M and 9,500 K."""
+    monkeypatch.setattr(pipeline, "now_taipei", lambda: MRT_NOW)
+    at = run_app()
+    top = chart_by_title(at, "前20站")["data"][0]
+    ranking = dict(zip(top["y"], numbers(top["x"])))
+    assert ranking["台北車站"] == pytest.approx(4750.196) and max(ranking.values()) == pytest.approx(4750.196)
+    assert numbers(chart_by_title(at, "年度總進站人次")["data"][0]["y"]) == [pytest.approx(NOV_TOTAL)]
+    assert numbers(chart_by_title(at, "熱力圖")["data"][0]["z"]) == [pytest.approx(NOV_TOTAL)]
+    assert numbers(chart_by_title(at, "各月份平均進站人次")["data"][0]["y"]) == [pytest.approx(NOV_TOTAL)]
+
+
+def test_year_labels_are_drawn_as_categories_not_numbers(fake_api, monkeypatch):
+    """M1: Plotly guessed a numeric axis from labels like "2025" and silently
+    dropped "2026（11個月）".  Seen in a browser: 6 of 7 bars."""
+    monkeypatch.setattr(pipeline, "now_taipei", lambda: MRT_NOW)
+    serve_ridership(monkeypatch, {(2026, 11): ridership_fixture(),
+                                  (2025, 11): make_ods(2025, 11, realistic(2025, 11, scale=0.9)),
+                                  (2025, 10): make_ods(2025, 10, realistic(2025, 10, scale=0.9))})
+    at = run_app()
+    years = chart_by_title(at, "年度總進站人次")
+    assert years["data"][0]["x"] == ["2025（2個月）", "2026（1個月）"]
+    assert years["layout"]["xaxis"]["type"] == "category"
+    growth = chart_by_title(at, "年增率")
+    assert [t["x"] for t in growth["data"]] == [["2026（1個月同期）"]]
+    assert growth["layout"]["xaxis"]["type"] == "category"
+    assert chart_by_title(at, "月均進站人次")["layout"]["xaxis"]["type"] == "category"
+    assert chart_by_title(at, "熱力圖")["layout"]["yaxis"]["type"] == "category"
+    # every other bar chart of the page uses labels that Plotly cannot mistake for numbers
+    for part in ("前20站", "轉乘站重複計入", "各月份平均"):
+        data = chart_by_title(at, part)["data"][0]
+        labels = data["y"] if data.get("orientation") == "h" else data["x"]
+        assert not any(re.fullmatch(r"[\d.]+", str(label)) for label in labels), part
+
+
+def test_missing_months_are_gaps_in_the_trend_line(fake_api, monkeypatch):
+    """Missed breakage 5: September and November loaded, October not."""
+    monkeypatch.setattr(pipeline, "now_taipei", lambda: MRT_NOW)
+    serve_ridership(monkeypatch, {(2026, 11): ridership_fixture(),
+                                  (2026, 9): make_ods(2026, 9, realistic(2026, 9))})
+    at = run_app()
+    trend = chart_by_title(at, "各路線車站月進站人次（百萬")
+    assert len(trend["data"]) == 6
+    for trace in trend["data"]:
+        assert trace["connectgaps"] is False
+        values = numbers(trace["y"])
+        assert len(values) == 3 and values[1] != values[1]              # October is NaN: a gap, not a bridge
+    assert any("2026/10" in c.value for c in at.caption)
+
+
+def test_month_without_some_stations_is_marked_wherever_its_number_appears(fake_api, monkeypatch):
+    """M3: three stations have an empty day in the official file."""
+    monkeypatch.setattr(pipeline, "now_taipei", lambda: MRT_NOW)
+    stations = realistic(2026, 11, holes=("台北車站", "西門", "市政府"))
+    stations["X&Y[l](//e.example)"] = 5000                               # a column that is no station of the page
+    serve_ridership(monkeypatch, {(2026, 11): make_ods(2026, 11, stations)})
+    at = run_app()
+    value, html = card(at, "2026年11月捷運總進站人次")
+    assert float(value.rstrip("M")) < 60                                 # lower than the real 67.9 M ...
+    assert "1 個月份缺部分車站" in html and DEMO not in html             # ... and the card says why
+    warnings = [w.value for w in at.warning]
+    assert len(warnings) == 2                                            # ridership tab and trend tab
+    for text in warnings:
+        assert "2026年11月" in text and "偏低" in text
+        assert "部分日期缺值：台北車站、市政府、西門" in text
+        assert "本頁未列的車站：X&#38;Y&#91;l&#93;&#40;//e.example&#41;" in text and "[l](" not in text
+    assert "捷運進站人次：1 個月份缺部分車站" in " ".join(c.value for c in at.sidebar.caption)
+    for title in chart_titles(at):
+        if "進站人次" in title and "氣溫" not in title:
+            assert "1 個月份缺部分車站" in title, title
+
+
+def test_note_about_missing_stations_follows_the_selected_years(fake_api, monkeypatch):
+    """November 2025 lacks a station, November 2026 is complete."""
+    monkeypatch.setattr(pipeline, "now_taipei", lambda: MRT_NOW)
+    serve_ridership(monkeypatch, {
+        (2026, 11): ridership_fixture(),
+        (2025, 11): make_ods(2025, 11, realistic(2025, 11, without=("淡水",)))})
+    at = run_app()
+    assert all("2025年11月" in w.value and "檔案中沒有這一站：淡水" in w.value for w in at.warning) and len(at.warning) == 2
+    assert "1 個月份缺部分車站" in card(at, "2026年11月捷運總進站人次")[1]   # the card's change compares with 2025
+    at = ok(at.sidebar.slider[0].set_value((2026, 2026)).run())
+    assert not at.warning
+    assert "缺部分車站" not in card(at, "2026年11月捷運總進站人次")[1]
+    assert "缺部分車站" not in " ".join(chart_titles(at))
+
+
+def test_complete_months_carry_no_note(fake_api, metro_files, monkeypatch):
+    monkeypatch.setattr(pipeline, "now_taipei", lambda: MRT_NOW)
+    at = run_app()
+    assert "缺部分車站" not in everything(at)
+
+
+def test_damaged_newest_file_on_a_new_database_does_not_leave_the_page_empty(fake_api, monkeypatch):
+    """M2: the page showed "—" and downloaded the same file on every rerun."""
+    monkeypatch.setattr(pipeline, "now_taipei", lambda: MRT_NOW)
+    calls = serve_ridership(monkeypatch, {(2026, 11): DAMAGED["corrupt compressed data"]()})
+    at = run_app()
+    value, html = card(at, "2026年11月捷運總進站人次")
+    assert value.endswith("M") and DEMO in html                          # labelled demo rows, not an empty card
+    assert any("示範用模擬資料" in w.value for w in at.warning)
+    downloads = len(calls)
+    for _ in range(3):
+        ok(at.run())
+    assert len(calls) == downloads and calls.count(calls[0]) == 1        # no download on page reruns
+
+
+def test_circular_line_warning_is_on_both_tabs_that_compare_over_time(fake_api, metro_files, monkeypatch):
+    """L1."""
+    monkeypatch.setattr(pipeline, "now_taipei", lambda: MRT_NOW)
+    at = run_app()
+    notes = [c.value for c in at.caption if "環狀線：官方檔案自 2023 年 5 月起" in c.value]
+    assert len(notes) == 2                                               # ridership tab and trend tab
+    assert all("地震" in n and "年增率" in n for n in notes)
+    at = ok(at.sidebar.multiselect[0].set_value(["板南線"]).run())
+    assert not [c.value for c in at.caption if "環狀線：官方檔案" in c.value]
+
+
+def test_a_selection_of_lines_is_not_called_the_total(fake_api, metro_files, monkeypatch):
+    """L3."""
+    monkeypatch.setattr(pipeline, "now_taipei", lambda: MRT_NOW)
+    at = run_app()
+    assert any("全系統旅運量" in c.value and "自行車" in c.value for c in at.caption)
+    at = ok(at.sidebar.multiselect[0].set_value(["環狀線"]).run())
+    labels = list(cards(at))
+    assert "2026年11月所選路線進站人次" in labels and not any("總進站人次" in label for label in labels)
+    titles = chart_titles(at)
+    assert any("年度所選路線進站人次" in t for t in titles) and not any("總進站人次" in t for t in titles)
+

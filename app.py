@@ -17,7 +17,7 @@ from contextlib import closing
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from etl.pipeline import (
     run_all, ensure_data, get_conn, get_json, read_status, source_state, now_taipei,
-    current_weather_index, mrt_state, STATION_COORDS, HTTP_HEADERS, REAL,
+    current_weather_index, mrt_state, read_mrt_notes, STATION_COORDS, HTTP_HEADERS, REAL,
 )
 from etl.ridership import RIDERSHIP_ATTRIBUTION, RIDERSHIP_PAGE
 from etl.scheduler import start_scheduler
@@ -91,7 +91,7 @@ st.markdown("""
 
 # ── Data loading ──────────────────────────────────────────────────────────────
 
-def _load(sql, source, text_cols=()):
+def _load(sql, source, text_cols=(), extra=None):
     """Rows of one source plus that source's status row.
 
     Both are read in one transaction and cached as one value, so the label
@@ -103,6 +103,7 @@ def _load(sql, source, text_cols=()):
         conn.execute("BEGIN")
         df = pd.read_sql(sql, conn)
         status = read_status(conn).get(source)
+        more = extra(conn) if extra else None
     # Every row says where it came from.  Rows without the "real" mark (demo
     # rows, or rows written by older code that had no such mark) are never
     # credited to the real source, whatever the status table says.
@@ -110,12 +111,13 @@ def _load(sql, source, text_cols=()):
         status = None
     for col in text_cols:  # names come from third parties: see etl/text.py
         df[col] = df[col].map(clean_text)
-    return df, status
+    return (df, status, more) if extra else (df, status)
 
 
 @st.cache_data(ttl=300)  # refresh every 5 minutes
 def load_mrt_monthly():
-    return _load("SELECT * FROM mrt_monthly", "mrt")
+    """Rows, status and the months stored without some of their stations."""
+    return _load("SELECT * FROM mrt_monthly", "mrt", extra=read_mrt_notes)
 
 
 @st.cache_data(ttl=300)
@@ -264,7 +266,7 @@ try:
             _clear_data_caches()
 
     # Load data (each loader returns the rows together with their origin)
-    df_mrt, _st_mrt = load_mrt_monthly()
+    df_mrt, _st_mrt, _mrt_notes = load_mrt_monthly()
     df_youbike, _st_youbike = load_youbike_latest()
     df_weather, _st_weather = load_weather_latest()
     df_aqi, _st_aqi = load_aqi_latest()
@@ -289,13 +291,24 @@ SRC = {
 }
 
 
+# Months in the selected years whose official file lacked stations: their
+# totals are too low, and every ridership number that includes them says so.
+MRT_PARTIAL = {ym: issues for ym, issues in (_mrt_notes or {}).items()
+               if SRC["mrt"]["kind"] != "generated" and year_range[0] <= ym[0] <= year_range[1]}
+
+
 def origin_text(source):
     """'' for current real data, otherwise what the user must be told."""
     state = SRC[source]
     if state["kind"] == "generated":
         return "示範資料"
-    if state["kind"] == "stale" and source == "mrt":
-        return f"非最新，資料至 {state['as_of'][0]}年{state['as_of'][1]}月"
+    if source == "mrt":
+        notes = []
+        if state["kind"] == "stale":
+            notes.append(f"非最新，資料至 {state['as_of'][0]}年{state['as_of'][1]}月")
+        if MRT_PARTIAL:
+            notes.append(f"{len(MRT_PARTIAL)} 個月份缺部分車站")
+        return "；".join(notes)
     if state["kind"] == "stale":
         return f"非即時，{state['as_of']:%m/%d %H:%M} 的資料"
     return ""
@@ -319,6 +332,28 @@ def T(title, *sources):
     """Chart title with the same note in plain text."""
     notes = _origin_notes(sources)
     return f"{title}（{'；'.join(notes)}）" if notes else title
+
+
+def circular_line_note():
+    """Shown wherever 環狀線 numbers are compared over time."""
+    if SRC["mrt"]["kind"] != "generated" and "環狀線" in selected_lines:
+        st.caption("⚠️ 環狀線：官方檔案自 2023 年 5 月起沒有環狀線各站的出站人次，進站人次也比先前月份大幅減少；"
+                   "中原、板新、橋和三站在 2024 年 5 月至 11 月為 0（據報導，2024 年 4 月 3 日地震後該區段停駛，同年 12 月恢復）。"
+                   "本頁照官方檔案顯示，該線 2023 年 5 月以後的數字可能不完整，請勿與之前的月份或年度直接比較"
+                   "（包含年增率與各路線月均圖）。")
+
+
+def partial_months_note():
+    """Names the months stored without some stations, and the stations."""
+    if not MRT_PARTIAL:
+        return
+    kinds = (("incomplete", "部分日期缺值"), ("missing", "檔案中沒有這一站"), ("unmatched", "本頁未列的車站"))
+    lines = []
+    for (year, month), issues in sorted(MRT_PARTIAL.items()):
+        parts = [f"{label}：{'、'.join(esc(n) for n in issues[kind])}" for kind, label in kinds if issues.get(kind)]
+        lines.append(f"- {year}年{month}月　" + "；".join(parts))
+    st.warning("以下月份的官方檔案缺少部分車站的資料。這些車站**沒有計入**該月的數字，所以該月的合計與相關圖表**偏低**；"
+               "本頁不以估計值填補，之後會重新下載檢查官方是否已更正。\n\n" + "\n".join(lines))
 
 
 def section(text, *sources):
@@ -347,7 +382,7 @@ _notes = []
 for _src, _label in SOURCE_LABELS.items():
     if SRC[_src]["kind"] == "generated":
         _notes.append(f"{_label}：示範資料")
-    elif SRC[_src]["kind"] == "stale" and _src == "mrt":
+    elif _src == "mrt" and origin_text(_src):
         _notes.append(f"{_label}：{origin_text(_src)}")
     elif SRC[_src]["kind"] == "stale":
         _notes.append(f"{_label}：非即時，顯示上次資料（{SRC[_src]['as_of']:%m/%d %H:%M}）")
@@ -390,11 +425,14 @@ k1, k2, k3, k4, k5 = st.columns(5)
 # Total passengers in the last month of the selection
 # (previous month is looked up across the year boundary; None = not available)
 total_pass, delta_pass, _latest_month = month_over_month(df_mrt_s)
+# "Total" only when every line is selected; otherwise it is a selection.
+_all_lines = set(selected_lines) == set(COLOR_LINE)
+_scope = "捷運總進站人次" if _all_lines else "所選路線進站人次"
 if total_pass is None:
     _pass_value, _pass_label = "—", "捷運總進站人次（所選範圍無資料）"
 else:
     _pass_value = f"{total_pass/1e6:.1f}M"
-    _pass_label = f"{_latest_month[0]}年{_latest_month[1]}月捷運總進站人次"
+    _pass_label = f"{_latest_month[0]}年{_latest_month[1]}月{_scope}"
 if delta_pass is None:
     _delta_html = "<div class='metric-delta'>— vs 上月</div>"
 else:
@@ -881,10 +919,10 @@ with tab1:
         st.caption("官方統計檔只有各站每日的進站、出站人次，沒有分路線，也沒有分時資料。"
                    "「各路線」的數字是該路線所有車站的進站人次合計，轉乘站會計入每一條經過的路線，"
                    "所以各路線不能相加；全系統合計則每站只算一次。")
-        if "環狀線" in selected_lines:
-            st.caption("⚠️ 環狀線：官方檔案自 2023 年 5 月起沒有環狀線各站的出站人次，進站人次也比先前月份大幅減少"
-                       "（部分車站在 2024 年有數個月為 0）。本頁照官方檔案顯示，該線 2023 年 5 月以後的數字可能不完整，"
-                       "請勿與之前的月份直接比較。")
+        st.caption("本頁的合計是各站進站人次的加總。官方另外公布的「全系統旅運量」還包含沒有閘門起訖紀錄的票種"
+                   "（例如攜帶自行車單程票），所以兩者不會完全相同。")
+        circular_line_note()
+        partial_months_note()
     section("各路線車站月進站人次趨勢", "mrt")
 
     if not df_mrt_f.empty:
@@ -979,8 +1017,12 @@ with tab1:
                 hovertemplate="%{x}<br>%{y:.1f}M 進站人次<extra></extra>"
             ))
             fig_yr.update_layout(**PLOTLY_LAYOUT, height=200,
-                                 title=dict(text=T("年度總進站人次（百萬；未滿 12 個月的年度已註明）", "mrt"),
+                                 title=dict(text=T(f"年度{'總' if _all_lines else '所選路線'}進站人次"
+                                                   "（百萬；未滿 12 個月的年度已註明）", "mrt"),
                                             font=dict(size=13)))
+            # Labels such as "2026（11個月）" are text.  Left to itself Plotly
+            # reads the axis as numbers and silently drops such a bar.
+            fig_yr.update_xaxes(type="category")
             st.plotly_chart(fig_yr, width="stretch")
 
     # Heatmap
@@ -1001,6 +1043,7 @@ with tab1:
         ))
         fig_heat.update_layout(**PLOTLY_LAYOUT, height=220,
                                title=dict(text=T("年月進站人次熱力圖（空白＝無資料）", "mrt"), font=dict(size=13)))
+        fig_heat.update_yaxes(type="category")
         st.plotly_chart(fig_heat, width="stretch")
 
 
@@ -1273,6 +1316,8 @@ with tab5:
     section("城市移動力綜合趨勢分析", "mrt")
 
     if not df_mrt_f.empty:
+        circular_line_note()
+        partial_months_note()
         # Year-over-year growth, only between the same months of two years
         _growth = yearly_growth(df_mrt_s)
         _n_months = {year: n for year, _, n in yearly_totals(df_mrt_s)}
@@ -1299,6 +1344,7 @@ with tab5:
                 fig_growth.update_layout(**PLOTLY_LAYOUT, height=300,
                                          title=dict(text=T("年增率 % (YoY；與前一年相同月份比較)", "mrt"), font=dict(size=13)),
                                          showlegend=False, yaxis_title="年增率 (%)")
+                fig_growth.update_xaxes(type="category")  # see fig_yr
                 st.plotly_chart(fig_growth, width="stretch")
             else:
                 st.info("需要連續兩年、相同月份的資料才能計算年增率。")
@@ -1317,6 +1363,7 @@ with tab5:
             fig_area.update_layout(**PLOTLY_LAYOUT, height=300,
                                    title=dict(text=T("各路線車站月均進站人次（百萬/月；轉乘站計入每條路線）", "mrt"),
                                               font=dict(size=13)))
+            fig_area.update_xaxes(type="category")
             st.plotly_chart(fig_area, width="stretch")
 
         # MRT vs YouBike comparison
