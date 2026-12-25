@@ -240,7 +240,7 @@ def test_mrt_data_is_generated_once_and_extends_with_the_calendar():
     pipeline.init_db()
     assert pipeline.fetch_mrt_data(datetime(2026, 12, 25)) == "synthetic"
     n = count("mrt_monthly")
-    assert pipeline.fetch_mrt_data(datetime(2026, 12, 26)) == "skipped"
+    assert pipeline.fetch_mrt_data(datetime(2026, 12, 26)) == "synthetic"
     assert count("mrt_monthly") == n
     # January: the last completed month is December of the previous year
     assert pipeline.fetch_mrt_data(datetime(2027, 1, 2)) == "synthetic"
@@ -404,7 +404,8 @@ def test_day_old_data_with_the_api_down_is_stale_with_its_real_time(fake_api, ap
     assert pipeline.ensure_data() is True
     state = pipeline.source_state(pipeline.get_status()["youbike"])
     assert state["kind"] == "stale"
-    assert state["as_of"] == then.replace(microsecond=0)
+    # the time the feed itself reported (one minute before the fetch), not the fetch time
+    assert state["as_of"] == then.replace(microsecond=0) - timedelta(minutes=1)
     # the failed attempt is remembered, so reruns do not retry on every click
     assert pipeline.ensure_data() is False
 

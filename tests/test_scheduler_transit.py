@@ -199,3 +199,44 @@ def test_parse_geocode_good_and_empty():
 def test_parse_geocode_malformed_raises_value_error(data):
     with pytest.raises(ValueError):
         transit.parse_geocode(data)
+
+
+# ── ridership summaries ──────────────────────────────────────────────────────
+
+def _ridership(rows):
+    import pandas as pd
+    return pd.DataFrame(rows, columns=["year", "month", "station", "line", "passengers"])
+
+
+def test_interchange_station_is_counted_once_in_totals():
+    df = _ridership([
+        (2026, 11, "台北車站", "板南線", 100), (2026, 11, "台北車站", "淡水信義線", 100),
+        (2026, 11, "西門", "板南線", 10), (2026, 10, "台北車站", "板南線", 80),
+    ])
+    once = transit.station_months(df)
+    assert len(once) == 3
+    assert transit.month_over_month(once)[0] == 110            # not 210
+
+
+def test_yearly_totals_say_how_many_months_they_cover():
+    df = _ridership([(2025, m, "A", "L", 10) for m in range(1, 13)] + [(2026, m, "A", "L", 20) for m in (1, 2, 3)])
+    assert transit.yearly_totals(df) == [(2025, 120, 12), (2026, 60, 3)]
+    assert transit.yearly_totals(df.iloc[0:0]) == []
+
+
+def test_yearly_growth_compares_the_same_months_only():
+    df = _ridership([(2025, m, "A", "L", 10) for m in range(1, 13)] + [(2026, m, "A", "L", 20) for m in (1, 2, 3)])
+    # Jan-Mar 2026 (60) against Jan-Mar 2025 (30), not against the whole of 2025 (120)
+    assert transit.yearly_growth(df) == {2026: 100.0}
+    # 2026 has a month that 2025 lacks: no rate rather than a wrong one
+    gap = _ridership([(2025, 1, "A", "L", 10), (2026, 1, "A", "L", 20), (2026, 2, "A", "L", 20)])
+    assert transit.yearly_growth(gap) == {}
+    assert transit.yearly_growth(df.iloc[0:0]) == {}
+
+
+def test_youbike_dock_is_matched_to_a_station_by_its_whole_name():
+    names = ["中山", "台北車站", "大安"]
+    assert transit.youbike_station_for("捷運中山站(2號出口)", names) == "中山"
+    assert transit.youbike_station_for("捷運中山國中站", names) is None      # not 中山
+    assert transit.youbike_station_for("捷運大安森林公園站", names) is None  # not 大安
+    assert transit.youbike_station_for("中山公園", names) is None

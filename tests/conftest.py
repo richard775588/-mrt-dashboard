@@ -3,6 +3,7 @@ import io
 import json
 import os
 import sys
+from datetime import date, datetime, timedelta
 
 import pytest
 import requests
@@ -11,7 +12,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from etl import pipeline  # noqa: E402
+from etl import pipeline, ridership  # noqa: E402
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 _REAL_REQUEST = requests.sessions.Session.request
@@ -23,9 +24,40 @@ FIXTURE_FILES = {
 }
 
 
-def load_fixture(name):
+FIXTURE_DAY = date(2026, 12, 25)  # the day the live answers were saved
+RIDERSHIP_FIXTURE = (2026, 11)    # tests/fixtures/ridership_202611.ods, unmodified official file
+
+
+def load_fixture(name, raw=False):
+    """A saved API answer, moved in time so that it looks freshly fetched.
+
+    The pipeline refuses weather without a recent reading and dates YouBike
+    data by the feed's own ``updateTime``, so the saved answers would turn
+    "old" the day after they were recorded.  Weather hours are shifted by
+    whole days (the day of recording becomes today) and the YouBike update
+    time becomes one minute ago, both by the pipeline's (patchable) clock.
+    ``raw=True`` returns the file as saved.
+    """
     with open(os.path.join(FIXTURES, name), encoding="utf-8") as f:
-        return json.load(f)
+        data = json.load(f)
+    if raw:
+        return data
+    now = pipeline.now_taipei()
+    if name == "open_meteo_hourly.json":
+        shift = timedelta(days=(now.date() - FIXTURE_DAY).days)
+        data["hourly"]["time"] = [
+            (datetime.fromisoformat(t) + shift).isoformat(timespec="minutes") for t in data["hourly"]["time"]]
+    elif name == "youbike_immediate.json":
+        stamp = (now - timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
+        for record in data:
+            if isinstance(record, dict) and "updateTime" in record:
+                record["updateTime"] = record["srcUpdateTime"] = stamp
+    return data
+
+
+def ridership_fixture():
+    with open(os.path.join(FIXTURES, "ridership_202611.ods"), "rb") as f:
+        return f.read()
 
 
 def json_response(body, status=200):
@@ -52,6 +84,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.delenv(pipeline.AQI_API_KEY_ENV, raising=False)
     monkeypatch.setitem(pipeline._last_run, "finished", None)
     monkeypatch.setitem(pipeline._last_run, "results", None)
+    monkeypatch.setattr(pipeline, "MRT_PAUSE", 0)  # no politeness pause between fake downloads
 
     def blocked(self, method, url, *args, **kwargs):
         if url.startswith("http://127.0.0.1:"):
@@ -76,6 +109,26 @@ def fake_api(monkeypatch):
 
     monkeypatch.setattr(pipeline, "_get_json", fake_get_json)
     monkeypatch.setenv(pipeline.AQI_API_KEY_ENV, "test-key-not-real")
+    return calls
+
+
+@pytest.fixture
+def metro_files(monkeypatch):
+    """Serve the saved official ridership file for 2026-11; every other
+    month answers 404 like a month that is not published.  Returns the list
+    of URLs that were requested."""
+    calls = []
+    url_ok = ridership.ridership_url(*RIDERSHIP_FIXTURE)
+
+    def fake_get_file(url):
+        calls.append(url)
+        if url == url_ok:
+            return ridership_fixture()
+        response = requests.Response()
+        response.status_code = 404
+        raise requests.HTTPError("404 Not Found", response=response)
+
+    monkeypatch.setattr(pipeline, "_get_file", fake_get_file)
     return calls
 
 

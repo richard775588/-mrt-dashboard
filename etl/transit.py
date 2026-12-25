@@ -85,6 +85,63 @@ def month_over_month(df):
     return total, (total - prev) / prev * 100, when
 
 
+def station_months(df):
+    """One row per (year, month, station).
+
+    mrt_monthly holds an interchange station once per line, each time with
+    the station's full count.  Any total over several lines must count such
+    a station once, or the busiest stations are counted two or three times.
+    """
+    return df.drop_duplicates(["year", "month", "station"])
+
+
+def yearly_totals(df):
+    """[(year, total, months present)] in year order.
+
+    ``df`` must already be one row per station and month (station_months).
+    A year with fewer than 12 months is not a full-year figure; callers must
+    say so next to the number.
+    """
+    if df.empty:
+        return []
+    result = []
+    for year, part in df.groupby("year"):
+        result.append((int(year), int(part["passengers"].sum()), int(part["month"].nunique())))
+    return result
+
+
+def yearly_growth(df):
+    """{year: % change} against the same months one year earlier.
+
+    A year is only compared when every one of its months is also present in
+    the year before; otherwise it is left out, because a 12-month year
+    against an 11-month year is not a growth rate.  ``df`` as in yearly_totals.
+    """
+    if df.empty:
+        return {}
+    monthly = df.groupby(["year", "month"])["passengers"].sum()
+    growth = {}
+    for year in sorted({int(y) for y, _ in monthly.index}):
+        months = [m for y, m in monthly.index if y == year]
+        if not all((year - 1, m) in monthly.index for m in months):
+            continue
+        before = sum(int(monthly[(year - 1, m)]) for m in months)
+        if before > 0:
+            growth[year] = (sum(int(monthly[(year, m)]) for m in months) - before) / before * 100
+    return growth
+
+
+def youbike_station_for(station_name, mrt_names):
+    """The MRT station a YouBike dock is named after ("捷運中山站(2號出口)" →
+    "中山"), or None.  The whole name between 捷運 and 站 must match:
+    "中山" must not claim "捷運中山國中站".
+    """
+    for name in mrt_names:
+        if f"捷運{name}站" in str(station_name):
+            return name
+    return None
+
+
 # Monitoring stations in Taipei City as published by the Ministry of
 # Environment (the live feed), followed by the extra names that only exist in
 # the built-in demo data.

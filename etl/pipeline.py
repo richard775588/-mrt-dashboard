@@ -1,7 +1,9 @@
 """
 ETL Pipeline for Taipei MRT Dashboard
 Data sources:
-  1. Taipei MRT passenger data (synthetic demo data, see fetch_mrt_data)
+  1. Taipei Metro station entries per month (official monthly files, see
+     etl/ridership.py and fetch_mrt_data; demo data only until the first
+     successful download)
   2. YouBike 2.0 real-time station data
   3. Open-Meteo weather (no API key needed)
   4. Taiwan MOENV (formerly EPA) AQI data (needs MOENV_API_KEY)
@@ -31,6 +33,7 @@ except ImportError:  # run directly as ``python etl/pipeline.py``
     import sys
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from etl.text import clean_text
+from etl.ridership import MAX_ODS_BYTES, parse_ridership_ods, ridership_url
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'data', 'dashboard.db')
 
@@ -55,6 +58,8 @@ STALE_AFTER = timedelta(minutes=15)
 MIN_RUN_INTERVAL = 60
 # A batch much smaller than the last good one is a broken feed, not news.
 MIN_BATCH_RATIO = 0.5
+# The weather answer must contain a reading at most this old.
+WEATHER_MAX_AGE = timedelta(hours=2)
 LIVE_SOURCES = ("youbike", "weather", "aqi")
 
 YOUBIKE_URL = "https://tcgbusfs.blob.core.windows.net/dotapp/youbike/v2/youbike_immediate.json"
@@ -68,6 +73,12 @@ WEATHER_PARAMS = {
 AQI_URL = "https://data.moenv.gov.tw/api/v2/aqx_p_432"
 AQI_API_KEY_ENV = "MOENV_API_KEY"
 AQI_COUNTY = "臺北市"
+
+# Every data row records where it came from.  Only rows marked REAL may be
+# shown as real data; rows written by older code have no mark (NULL) and
+# count as generated, whatever etl_status says.
+REAL = "real"
+GENERATED = "generated"
 
 _TABLES = ("mrt_monthly", "youbike_snapshot", "weather_hourly", "aqi_snapshot")
 _LIVE_TABLES = ("youbike_snapshot", "weather_hourly", "aqi_snapshot")
@@ -132,12 +143,30 @@ def init_db():
         except sqlite3.OperationalError:
             pass  # e.g. a filesystem without shared-memory support
 
+        # One write transaction for the whole upgrade: a second process
+        # starting at the same moment waits here and then finds it done, so
+        # the one-time clean-up below can never run after real data arrived.
+        c.execute("BEGIN IMMEDIATE")
+
+        # passengers = entries (進站人次) of the station in that month.  An
+        # interchange station has one row per line with the same numbers.
         c.execute('''CREATE TABLE IF NOT EXISTS mrt_monthly (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             year INTEGER, month INTEGER,
             station TEXT, line TEXT,
             passengers INTEGER,
-            fetched_at TEXT
+            fetched_at TEXT,
+            exits INTEGER,
+            origin TEXT
+        )''')
+
+        # Which monthly ridership files were asked for, and what happened, so
+        # that no file is downloaded twice and a missing one is not requested
+        # again every five minutes.
+        c.execute('''CREATE TABLE IF NOT EXISTS mrt_fetch_log (
+            year INTEGER, month INTEGER,
+            attempted_at TEXT, result TEXT, note TEXT,
+            PRIMARY KEY (year, month)
         )''')
 
         c.execute('''CREATE TABLE IF NOT EXISTS youbike_snapshot (
@@ -197,6 +226,15 @@ def init_db():
             if "row_count" not in cols:
                 c.execute("ALTER TABLE etl_status ADD COLUMN row_count INTEGER")
 
+        # Tables created by older code: add the origin mark.  Existing rows
+        # keep NULL (= origin unknown = treated as generated).
+        for table in _TABLES:
+            cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+            if "origin" not in cols:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN origin TEXT")
+            if table == "mrt_monthly" and "exits" not in cols:
+                c.execute("ALTER TABLE mrt_monthly ADD COLUMN exits INTEGER")
+
         c.execute("CREATE INDEX IF NOT EXISTS idx_youbike_fetched ON youbike_snapshot(fetched_at)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_aqi_fetched ON aqi_snapshot(fetched_at)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_weather_fetched ON weather_hourly(fetched_at)")
@@ -216,16 +254,19 @@ def _status_row(conn, source):
     return dict(zip(_STATUS_COLUMNS, row)) if row else None
 
 
-def _set_status(conn, source, mode, detail="", row_count=None):
+def _set_status(conn, source, mode, detail="", row_count=None, as_of=None):
     """Record the outcome of a fetch attempt.
 
     live       real data was stored just now (sets last_success / row_count)
     stale      the API failed; rows from the last success are still shown
     synthetic  the rows are generated demo data (no last_success)
+
+    ``as_of`` is the time the data itself is from, when the feed says so and
+    it is older than now (a feed that answers but has stopped updating).
     """
     now = _stamp()
     if mode == "live":
-        last_success = now
+        last_success = min(now, _stamp(as_of)) if as_of else now
     elif mode == "stale":
         prev = _status_row(conn, source) or {}
         last_success, row_count = prev.get("last_success"), prev.get("row_count")
@@ -298,7 +339,7 @@ def _to_int(value, default=None, lo=None, hi=None):
     return default if f is None else int(f)
 
 
-def _read_body(response, deadline):
+def _read_body(response, deadline, max_bytes=None):
     """Read a streamed response, enforcing a deadline for the whole body.
 
     ``timeout=`` in requests only limits each single read, so a server that
@@ -322,32 +363,65 @@ def _read_body(response, deadline):
     body = bytearray()
     for chunk in chunks():
         body += chunk
-        if len(body) > HTTP_MAX_BYTES:
+        if len(body) > (max_bytes or HTTP_MAX_BYTES):
             raise ValueError("response too large")
         if time.monotonic() > deadline:
-            raise requests.Timeout(f"no complete response within {HTTP_TOTAL_TIMEOUT} s")
+            raise requests.Timeout("no complete response within the time limit")
     return bytes(body)
+
+
+def get_bytes(url, params=None, headers=None, timeout=None, total_timeout=None, max_bytes=None):
+    """GET a document with connect, per-read, total time and size limits.
+
+    The request runs in a worker thread and the caller stops waiting at the
+    deadline.  ``timeout=`` in requests only limits each single socket read,
+    so a server that sends its headers (or body) a few bytes at a time would
+    otherwise never be timed out.  An abandoned worker ends by itself when
+    its socket read times out or the response is complete.
+    """
+    total = total_timeout or HTTP_TOTAL_TIMEOUT
+    deadline = time.monotonic() + total
+    box = {}
+
+    def work():
+        try:
+            r = requests.get(url, params=params, headers=headers or HTTP_HEADERS,
+                             timeout=timeout or HTTP_TIMEOUT, stream=True)
+            try:
+                r.raise_for_status()
+                box["body"] = _read_body(r, deadline, max_bytes)
+            finally:
+                r.close()
+        except BaseException as e:  # handed to the caller below
+            box["error"] = e
+
+    worker = threading.Thread(target=work, name="taipei-pulse-http", daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        raise requests.Timeout(f"no complete response within {total} s")
+    if "error" in box:
+        raise box["error"]
+    return box["body"]
 
 
 def get_json(url, params=None, headers=None, timeout=None, total_timeout=None):
     """GET a JSON document with connect, per-read and total time limits."""
-    deadline = time.monotonic() + (total_timeout or HTTP_TOTAL_TIMEOUT)
-    r = requests.get(url, params=params, headers=headers or HTTP_HEADERS,
-                     timeout=timeout or HTTP_TIMEOUT, stream=True)
+    text = get_bytes(url, params, headers, timeout, total_timeout).decode("utf-8-sig", errors="replace")
     try:
-        r.raise_for_status()
-        text = _read_body(r, deadline).decode("utf-8-sig", errors="replace")
-        try:
-            return json.loads(text)
-        except ValueError:
-            # e.g. a plain-text "daily quota exceeded" notice with status 200
-            raise ValueError(f"response is not JSON: {clean_text(text, 80)!r}") from None
-    finally:
-        r.close()
+        return json.loads(text)
+    except ValueError:
+        # e.g. a plain-text "daily quota exceeded" notice with status 200
+        raise ValueError(f"response is not JSON: {clean_text(text, 80)!r}") from None
 
 
 def _get_json(url, params=None):
     return get_json(url, params=params)
+
+
+def _get_file(url):
+    """One monthly ridership file (tests replace this)."""
+    return get_bytes(url, max_bytes=MAX_ODS_BYTES)
 
 
 def _safe_error(exc):
@@ -360,30 +434,49 @@ def _safe_error(exc):
     return text
 
 
-# ── ETL: MRT monthly passenger data ──────────────────────────────────────────
+# ── ETL: MRT monthly station entries ─────────────────────────────────────────
 
+# Line → stations, from the official station lists (TDX
+# Rail/Metro/StationOfLine for TRTC and NTMC, read 2026-12-25).  Names are
+# the ones the ridership files use, with the two exceptions in
+# RIDERSHIP_NAME_ALIASES.  The ridership files have one column per station
+# and no line column, so an interchange station is listed under every line
+# that calls there and its count cannot be split between them.
 MRT_STATIONS = {
-    # Line → list of stations (simplified subset for demo)
-    "淡水信義線": ["象山", "大安森林公園", "大安", "信義安和", "台北101/世貿", "市政府",
-                   "國父紀念館", "忠孝敦化", "忠孝復興", "忠孝新生", "善導寺", "台北車站",
-                   "中山", "雙連", "民權西路", "圓山", "劍潭", "士林", "芝山", "明德",
-                   "石牌", "唭哩岸", "奇岩", "北投", "新北投", "復興崗", "忠義", "關渡",
-                   "竹圍", "紅樹林", "淡水"],
-    "板南線": ["頂埔", "土城", "永寧", "海山", "亞東醫院", "府中", "板橋", "新埔",
+    "淡水信義線": ["廣慈/奉天宮", "象山", "台北101/世貿", "信義安和", "大安", "大安森林公園",
+                   "東門", "中正紀念堂", "台大醫院", "台北車站", "中山", "雙連", "民權西路",
+                   "圓山", "劍潭", "士林", "芝山", "明德", "石牌", "唭哩岸", "奇岩", "北投",
+                   "新北投", "復興崗", "忠義", "關渡", "竹圍", "紅樹林", "淡水"],
+    "板南線": ["頂埔", "永寧", "土城", "海山", "亞東醫院", "府中", "板橋", "新埔",
                "江子翠", "龍山寺", "西門", "台北車站", "善導寺", "忠孝新生", "忠孝復興",
                "忠孝敦化", "國父紀念館", "市政府", "永春", "後山埤", "昆陽", "南港",
                "南港展覽館"],
-    "中和新蘆線": ["迴龍", "丹鳳", "輔大", "新莊", "頭前庄", "先嗇宮", "三重國小",
-                   "三和國中", "徐匯中學", "台北橋", "菜寮", "三重", "大橋頭", "民權西路",
-                   "中山國小", "行天宮", "松江南京", "忠孝新生", "東門", "古亭", "景安",
-                   "中和", "南勢角"],
+    "中和新蘆線": ["南勢角", "景安", "永安市場", "頂溪", "古亭", "東門", "忠孝新生",
+                   "松江南京", "行天宮", "中山國小", "民權西路", "大橋頭", "台北橋", "菜寮",
+                   "三重", "先嗇宮", "頭前庄", "新莊", "輔大", "丹鳳", "迴龍", "三重國小",
+                   "三和國中", "徐匯中學", "三民高中", "蘆洲"],
     "文湖線": ["動物園", "木柵", "萬芳社區", "萬芳醫院", "辛亥", "麟光", "六張犁",
                "科技大樓", "大安", "忠孝復興", "南京復興", "中山國中", "松山機場",
                "大直", "劍南路", "西湖", "港墘", "文德", "內湖", "大湖公園", "葫洲",
-               "東湖", "元山", "新湖", "南港軟體園區", "南港展覽館"],
-    "松山新店線": ["松山", "南京三民", "台北小巨蛋", "南京復興", "松江南京", "中山",
-                   "北門", "西門", "小南門", "中正紀念堂", "古亭", "台電大樓", "公館",
-                   "萬隆", "景美", "大坪林", "七張", "新店區公所", "新店", "小碧潭"],
+               "東湖", "南港軟體園區", "南港展覽館"],
+    "松山新店線": ["新店", "新店區公所", "七張", "大坪林", "景美", "萬隆", "公館",
+                   "台電大樓", "古亭", "中正紀念堂", "小南門", "西門", "北門", "中山",
+                   "松江南京", "南京復興", "台北小巨蛋", "南京三民", "松山", "小碧潭"],
+    "環狀線": ["大坪林", "十四張", "秀朗橋", "景平", "景安", "中和", "橋和", "中原",
+               "板新", "板橋（環狀線）", "新埔民生", "頭前庄", "幸福", "新北產業園區"],
+}
+
+STATION_LINES = {}
+for _line, _stations in MRT_STATIONS.items():
+    for _station in _stations:
+        STATION_LINES.setdefault(_station, []).append(_line)
+
+# Ridership file column → station name on the page.  Only these two differ:
+# the files mark the two separate 板橋 stations with their line code
+# (BL07 on 板南線, Y16 on 環狀線; they have separate gates).
+RIDERSHIP_NAME_ALIASES = {
+    "BL板橋": "板橋",
+    "Y板橋": "板橋（環狀線）",
 }
 
 STATION_COORDS = {
@@ -401,6 +494,7 @@ STATION_COORDS = {
     "新店": (24.9683, 121.5401), "南勢角": (24.9975, 121.5117),
 }
 
+# Only used for the generated demo rows.
 MRT_BASE_VOLUME = {
     "台北車站": 180000, "忠孝復興": 95000, "西門": 88000,
     "中山": 75000, "市政府": 82000, "國父紀念館": 72000,
@@ -411,6 +505,23 @@ MRT_BASE_VOLUME = {
     "東門": 46000, "大安森林公園": 43000,
 }
 
+MRT_START = (2020, 1)       # first month the page shows
+MRT_MONTHS_PER_RUN = 24     # files per pipeline run while catching up (~80 KB each)
+MRT_RUN_BUDGET = 45         # seconds per run spent on ridership files
+MRT_PAUSE = 0.2             # seconds between two downloads
+MRT_PUBLISH_DAY = 15        # the file for a month is out by this day of the next
+# A file that was not usable is asked for again only after this long.
+MRT_RETRY = {
+    "not_published": timedelta(hours=6),   # 404: usually the newest month
+    "invalid": timedelta(hours=24),        # downloaded but failed validation
+}
+MRT_OUTAGE_PAUSE = timedelta(minutes=30)   # after a network error
+MRT_MIN_MATCHED = 0.5       # share of the page's stations a file must contain
+_OUTAGE_KEY = (0, 0)        # row in mrt_fetch_log that records the last outage
+
+_MRT_INSERT = ("INSERT INTO mrt_monthly "
+               "(year,month,station,line,passengers,exits,fetched_at,origin) VALUES (?,?,?,?,?,?,?,?)")
+
 
 def last_completed_month(now=None):
     """(year, month) of the month before ``now`` (Taipei time)."""
@@ -418,6 +529,24 @@ def last_completed_month(now=None):
     if now.month == 1:
         return now.year - 1, 12
     return now.year, now.month - 1
+
+
+def _months(start, end):
+    """Every (year, month) from ``start`` to ``end`` inclusive."""
+    months, (year, month) = [], start
+    while (year, month) <= tuple(end):
+        months.append((year, month))
+        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+    return months
+
+
+def expected_latest_month(now=None):
+    """Newest month whose ridership file should be published by ``now``."""
+    now = now or now_taipei()
+    latest = last_completed_month(now)
+    if now.day < MRT_PUBLISH_DAY:
+        latest = last_completed_month(datetime(latest[0], latest[1], 1))
+    return latest
 
 
 def build_mrt_rows(end_year, end_month, fetched_at):
@@ -439,38 +568,189 @@ def build_mrt_rows(end_year, end_month, fetched_at):
     return rows
 
 
-def fetch_mrt_data(now=None):
+def match_station(file_name):
+    """Page station name for a ridership file column, or None.
+
+    Exact names only (plus RIDERSHIP_NAME_ALIASES).  A column that does not
+    match is left out and reported, never assigned by similarity.
     """
-    Generate realistic synthetic MRT passenger data based on known patterns.
-    In production, replace with:
-      requests.get('https://data.metro.taipei/...')
+    name = RIDERSHIP_NAME_ALIASES.get(file_name, file_name)
+    return name if name in STATION_LINES else None
+
+
+def ridership_rows(parsed, fetched_at):
+    """(mrt_monthly rows, unmatched file columns) for one parsed file.
+
+    ``passengers`` is the month's entries.  One row per line the station is
+    on, each with the station's full count.
     """
-    now = now or now_taipei()
+    rows, unmatched, seen = [], [], set()
+    for name, entries in parsed["entries"].items():
+        station = match_station(name)
+        if station is None:
+            unmatched.append(clean_text(name, 30))
+            continue
+        if station in seen:
+            raise ValueError(f"two columns of the ridership file map to {station}")
+        seen.add(station)
+        for line in STATION_LINES[station]:
+            rows.append((parsed["year"], parsed["month"], station, line,
+                         entries, parsed["exits"].get(name), fetched_at, REAL))
+    if len(seen) < len(STATION_LINES) * MRT_MIN_MATCHED:
+        raise ValueError(f"only {len(seen)} of {len(STATION_LINES)} stations found in the ridership file")
+    return rows, sorted(unmatched)
+
+
+def _real_months(conn):
+    return sorted({(r[0], r[1]) for r in conn.execute(
+        "SELECT DISTINCT year, month FROM mrt_monthly WHERE origin = ?", (REAL,))})
+
+
+def _log_fetch(conn, ym, result, note="", now=None):
+    conn.execute(
+        "INSERT OR REPLACE INTO mrt_fetch_log (year, month, attempted_at, result, note) VALUES (?,?,?,?,?)",
+        (ym[0], ym[1], _stamp(now), result, clean_text(note, 300)))
+
+
+def _ridership_todo(conn, now):
+    """Months to download now, newest first: wanted, not stored, and not
+    recently found missing or invalid.  Empty during the pause after an outage."""
+    have = set(_real_months(conn))
+    log = {(r[0], r[1]): (_parse_stamp(r[2]), r[3]) for r in conn.execute(
+        "SELECT year, month, attempted_at, result FROM mrt_fetch_log")}
+    outage_at = log.get(_OUTAGE_KEY, (None, None))[0]
+    if outage_at is not None and timedelta(0) <= now - outage_at < MRT_OUTAGE_PAUSE:
+        return []
+    todo = []
+    for ym in reversed(_months(MRT_START, last_completed_month(now))):
+        if ym in have:
+            continue
+        at, result = log.get(ym, (None, None))
+        wait = MRT_RETRY.get(result)
+        if at is not None and wait is not None and timedelta(0) <= now - at < wait:
+            continue
+        todo.append(ym)
+    return todo
+
+
+def _finish_mrt(conn, now, problem=""):
+    """Set the status for what is in the table now; seed demo rows if there
+    is no real month at all.  Returns the mode."""
+    months = _real_months(conn)
+    if months:
+        _delete_unreal(conn, "mrt_monthly")  # never real and generated side by side
+        n_rows = conn.execute("SELECT COUNT(*) FROM mrt_monthly").fetchone()[0]
+        detail = f"{len(months)} months, {months[0][0]}-{months[0][1]:02d} to {months[-1][0]}-{months[-1][1]:02d}"
+        mode = "stale" if problem else "live"
+        _set_status(conn, "mrt", mode, f"{detail}; {problem}" if problem else detail, row_count=n_rows)
+        return mode
     end_year, end_month = last_completed_month(now)
-
-    with db() as conn:
-        latest = conn.execute("SELECT MAX(year*100+month) FROM mrt_monthly").fetchone()[0] or 0
-        if latest >= end_year * 100 + end_month:
-            print("[MRT] Data already up-to-date, skipping.")
-            return "skipped"
-
-        rows = build_mrt_rows(end_year, end_month, _stamp(now))
+    latest = conn.execute("SELECT MAX(year*100+month) FROM mrt_monthly").fetchone()[0] or 0
+    if latest < end_year * 100 + end_month:
         # Delete + insert in one transaction, so readers never see an empty table.
         conn.execute("DELETE FROM mrt_monthly")
         conn.executemany(
-            "INSERT INTO mrt_monthly (year,month,station,line,passengers,fetched_at) VALUES (?,?,?,?,?,?)",
-            rows
-        )
-        _set_status(conn, "mrt", "synthetic", "demo data")
-    print(f"[MRT] Inserted {len(rows)} rows (up to {end_year}-{end_month:02d}).")
+            "INSERT INTO mrt_monthly (year,month,station,line,passengers,fetched_at,origin) "
+            "VALUES (?,?,?,?,?,?,?)",
+            _with_origin(build_mrt_rows(end_year, end_month, _stamp(now)), GENERATED))
+    _set_status(conn, "mrt", "synthetic", problem or "no ridership file loaded yet; demo data")
     return "synthetic"
+
+
+def fetch_mrt_data(now=None, max_months=None):
+    """Load the official monthly station ridership files that are missing.
+
+    Each month is downloaded once and kept; a run fetches at most
+    ``max_months`` files, newest first, so a new database is filled over a
+    few runs.  A month whose file is missing or fails validation is left out
+    (and shown as a gap), and retried later.  If nothing real has ever been
+    loaded, labelled demo rows are generated; they are removed as soon as the
+    first real month is stored.  Returns the resulting mode
+    ("live", "stale" or "synthetic").
+    """
+    now = now or now_taipei()
+    limit = MRT_MONTHS_PER_RUN if max_months is None else max_months
+    with db() as conn:
+        todo = _ridership_todo(conn, now)[:limit]
+
+    problem, loaded = "", 0
+    started = time.monotonic()
+    for index, (year, month) in enumerate(todo):
+        if time.monotonic() - started > MRT_RUN_BUDGET:
+            break
+        if index:
+            time.sleep(MRT_PAUSE)
+        try:
+            data = _get_file(ridership_url(year, month))
+        except Exception as e:
+            response = getattr(e, "response", None)
+            if isinstance(e, requests.HTTPError) and getattr(response, "status_code", None) == 404:
+                with db() as conn:
+                    _log_fetch(conn, (year, month), "not_published", now=now)
+                continue
+            problem = f"download failed: {_safe_error(e)}"
+            with db() as conn:
+                _log_fetch(conn, _OUTAGE_KEY, "error", problem, now=now)
+            break  # the site is unreachable: do not try the other months now
+        try:
+            parsed = parse_ridership_ods(data, year, month)
+            rows, unmatched = ridership_rows(parsed, _stamp(now))
+        except ValueError as e:
+            with db() as conn:
+                _log_fetch(conn, (year, month), "invalid", str(e), now=now)
+            print(f"[MRT] {year}-{month:02d} rejected: {e}")
+            continue
+        notes = []
+        if unmatched:
+            notes.append("unmatched: " + ", ".join(unmatched))
+        if parsed["incomplete"]:
+            notes.append("incomplete: " + ", ".join(clean_text(n, 30) for n in parsed["incomplete"]))
+        with db() as conn:
+            _delete_unreal(conn, "mrt_monthly")
+            conn.execute("DELETE FROM mrt_monthly WHERE year = ? AND month = ?", (year, month))
+            conn.executemany(_MRT_INSERT, rows)
+            _log_fetch(conn, (year, month), "ok", "; ".join(notes), now=now)
+            conn.execute("DELETE FROM mrt_fetch_log WHERE year = 0 AND month = 0")
+            _finish_mrt(conn, now)
+        loaded += 1
+
+    with db() as conn:
+        if not problem:
+            outage = conn.execute(
+                "SELECT attempted_at, note FROM mrt_fetch_log WHERE year = 0 AND month = 0").fetchone()
+            if outage:  # still inside the pause after an earlier failure
+                problem = outage[1] or "download failed"
+        mode = _finish_mrt(conn, now, problem)
+    print(f"[MRT] {loaded} month file(s) loaded; mode {mode}" + (f" ({problem})" if problem else ""))
+    return mode
+
+
+def mrt_state(status_row, months, now=None):
+    """What the page may claim about the ridership rows on screen.
+
+    ``months`` are the (year, month) pairs of the rows that carry the REAL
+    mark.  kind is "generated" unless the status also says the data is real;
+    "live" when the newest month that should be published is there, else
+    "stale".  as_of is the newest month, missing the gaps since MRT_START.
+    """
+    months = sorted(set(months))
+    if not months or not status_row or status_row.get("mode") not in ("live", "stale"):
+        return {"kind": "generated", "as_of": None, "months": [], "missing": []}
+    have = set(months)
+    current = months[-1] >= expected_latest_month(now)
+    return {
+        "kind": "live" if current else "stale",
+        "as_of": months[-1],
+        "months": months,
+        "missing": [m for m in _months(MRT_START, months[-1]) if m not in have],
+    }
 
 
 # ── ETL: YouBike real-time ────────────────────────────────────────────────────
 
 _YOUBIKE_INSERT = """INSERT INTO youbike_snapshot
-    (station_id,station_name,district,lat,lng,total_bikes,available_bikes,available_slots,fetched_at)
-    VALUES (?,?,?,?,?,?,?,?,?)"""
+    (station_id,station_name,district,lat,lng,total_bikes,available_bikes,available_slots,fetched_at,origin)
+    VALUES (?,?,?,?,?,?,?,?,?,?)"""
 
 
 def _first(record, *keys):
@@ -538,27 +818,76 @@ def _check_batch_size(conn, source, n_rows, now=None):
             f"previous {prev['row_count']}; treated as a broken feed")
 
 
-def _store_snapshot(source, table, insert_sql, rows, fetched_at, unit):
+def _with_origin(rows, origin):
+    return [tuple(row) + (origin,) for row in rows]
+
+
+def _delete_unreal(conn, table):
+    """Remove rows that are generated or of unknown origin (written by the
+    code on `main`, which has no origin column)."""
+    if table not in _TABLES:
+        raise ValueError(f"unknown table: {table!r}")
+    conn.execute(f"DELETE FROM {table} WHERE origin IS NOT ?", (REAL,))
+
+
+def _shows_real_rows(conn, source, table):
+    """True when the rows the page would show for ``source`` are known to
+    be real: the status says so AND the newest rows carry the REAL mark."""
+    if table not in _TABLES:
+        raise ValueError(f"unknown table: {table!r}")
+    status = _status_row(conn, source)
+    if not (status and status["mode"] in ("live", "stale") and status["last_success"]):
+        return False
+    if table == "weather_hourly":  # replaced as a whole on every fetch
+        marks = conn.execute(f"SELECT DISTINCT origin FROM {table}").fetchall()
+    else:
+        marks = conn.execute(
+            f"SELECT DISTINCT origin FROM {table} "
+            f"WHERE fetched_at = (SELECT MAX(fetched_at) FROM {table})").fetchall()
+    return bool(marks) and all(m[0] == REAL for m in marks)
+
+
+def _store_snapshot(source, table, insert_sql, rows, fetched_at, unit, as_of=None):
     """Store one real batch for a snapshot table, or raise to keep the old one."""
     with db() as conn:
         _check_batch_size(conn, source, len(rows))
-        prev = _status_row(conn, source)
-        if not prev or prev["mode"] not in ("live", "stale"):
-            # Whatever is in the table is generated or of unknown origin.
-            conn.execute(f"DELETE FROM {table}")
+        # Whatever else is in the table is generated or of unknown origin.
+        _delete_unreal(conn, table)
         # Another process may have stored a batch in this very second.
         conn.execute(f"DELETE FROM {table} WHERE fetched_at = ?", (fetched_at,))
-        conn.executemany(insert_sql, rows)
+        conn.executemany(insert_sql, _with_origin(rows, REAL))
         _prune_snapshots(conn, table)
-        _set_status(conn, source, "live", f"{len(rows)} {unit}", row_count=len(rows))
+        _set_status(conn, source, "live", f"{len(rows)} {unit}", row_count=len(rows), as_of=as_of)
+
+
+def youbike_data_time(payload):
+    """Newest ``updateTime`` in the feed (Taipei time), or None.
+
+    The feed can keep answering with the same old numbers; the time of the
+    request then says nothing about how old the numbers are.
+    """
+    if isinstance(payload, dict):
+        payload = payload.get("data") or payload.get("retVal") or []
+        if isinstance(payload, dict):
+            payload = list(payload.values())
+    newest = None
+    for record in payload if isinstance(payload, list) else []:
+        if not isinstance(record, dict):
+            continue
+        stamp = _parse_stamp(str(_first(record, "updateTime", "mday") or "").strip().replace("/", "-"))
+        if stamp is not None and stamp.tzinfo is None and (newest is None or stamp > newest):
+            newest = stamp
+    return newest
 
 
 def fetch_youbike():
     """Fetch YouBike 2.0 real-time data from Taipei open data."""
     fetched_at = _stamp()
     try:
-        rows = parse_youbike(_get_json(YOUBIKE_URL), fetched_at)
-        _store_snapshot("youbike", "youbike_snapshot", _YOUBIKE_INSERT, rows, fetched_at, "stations")
+        payload = _get_json(YOUBIKE_URL)
+        rows = parse_youbike(payload, fetched_at)
+        _store_snapshot("youbike", "youbike_snapshot", _YOUBIKE_INSERT, rows, fetched_at, "stations",
+                        as_of=youbike_data_time(payload))
     except Exception as e:
         return _fallback("youbike", "youbike_snapshot", e,
                          lambda: synthetic_youbike_rows(fetched_at), _YOUBIKE_INSERT)
@@ -575,13 +904,11 @@ def _fallback(source, table, exc, make_rows, insert_sql):
     """
     msg = _safe_error(exc)
     with db() as conn:
-        current = _status_row(conn, source)
-        known_real = bool(current and current["mode"] in ("live", "stale") and current["last_success"])
-        if _table_count(conn, table) > 0 and known_real:
+        if _shows_real_rows(conn, source, table):
             mode = "stale"
         else:
             if _table_count(conn, table) == 0:
-                conn.executemany(insert_sql, make_rows())
+                conn.executemany(insert_sql, _with_origin(make_rows(), GENERATED))
             mode = "synthetic"
         _set_status(conn, source, mode, msg)
     print(f"[{source}] API failed ({msg}); "
@@ -625,7 +952,7 @@ def synthetic_youbike_rows(fetched_at):
 # ── ETL: Weather ──────────────────────────────────────────────────────────────
 
 _WEATHER_INSERT = ("INSERT INTO weather_hourly "
-                   "(fetched_at,temperature,precipitation,windspeed,weathercode) VALUES (?,?,?,?,?)")
+                   "(fetched_at,temperature,precipitation,windspeed,weathercode,origin) VALUES (?,?,?,?,?,?)")
 
 
 def parse_weather(payload):
@@ -657,19 +984,29 @@ def parse_weather(payload):
     return rows
 
 
+def _check_recent_weather(rows, now=None):
+    """Refuse an answer without a reading for the last two hours: the page
+    would show an old hour as "current" and call it live."""
+    now = now or now_taipei()
+    times = [_parse_stamp(row[0]) for row in rows]
+    if not any(t is not None and timedelta(0) <= now - t <= WEATHER_MAX_AGE for t in times):
+        raise ValueError("weather response has no reading for the last two hours")
+
+
 def fetch_weather():
     """Fetch Taipei hourly weather from Open-Meteo (past 2 days + forecast)."""
     try:
         rows = parse_weather(_get_json(WEATHER_URL, params=WEATHER_PARAMS))
+        _check_recent_weather(rows)
+        with db() as conn:
+            _check_batch_size(conn, "weather", len(rows))
+            # Replace in one transaction so we don't accumulate duplicates and
+            # readers never see an empty table.
+            conn.execute("DELETE FROM weather_hourly")
+            conn.executemany(_WEATHER_INSERT, _with_origin(rows, REAL))
+            _set_status(conn, "weather", "live", f"{len(rows)} hours", row_count=len(rows))
     except Exception as e:
         return _fallback("weather", "weather_hourly", e, synthetic_weather_rows, _WEATHER_INSERT)
-
-    with db() as conn:
-        # Replace in one transaction so we don't accumulate duplicates and
-        # readers never see an empty table.
-        conn.execute("DELETE FROM weather_hourly")
-        conn.executemany(_WEATHER_INSERT, rows)
-        _set_status(conn, "weather", "live", f"{len(rows)} hours", row_count=len(rows))
     print(f"[Weather] Inserted {len(rows)} hourly rows.")
     return "live"
 
@@ -709,7 +1046,7 @@ def current_weather_index(times, now=None):
 # ── ETL: AQI ─────────────────────────────────────────────────────────────────
 
 _AQI_INSERT = ("INSERT INTO aqi_snapshot "
-               "(fetched_at,station,district,aqi,status,pm25,pm10) VALUES (?,?,?,?,?,?,?)")
+               "(fetched_at,station,district,aqi,status,pm25,pm10,origin) VALUES (?,?,?,?,?,?,?,?)")
 
 _AQI_DEMO_STATIONS = [
     ("中山", "中山區", 65, 18.5, 32.1),
