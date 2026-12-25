@@ -699,6 +699,35 @@ def read_mrt_notes(conn):
     return notes
 
 
+def mrt_pause_until(conn=None, now=None):
+    """End of the pause that follows a failed ridership download, or None
+    when downloads are not paused."""
+    now = now or now_taipei()
+    if conn is None:
+        init_db()
+        with db() as own:
+            return mrt_pause_until(own, now)
+    row = conn.execute("SELECT attempted_at FROM mrt_fetch_log WHERE year = 0 AND month = 0").fetchone()
+    outage_at = _parse_stamp(row[0]) if row else None
+    if outage_at is not None and timedelta(0) <= now - outage_at < MRT_OUTAGE_PAUSE:
+        return outage_at + MRT_OUTAGE_PAUSE
+    return None
+
+
+def _ridership_never_tried(conn):
+    """No download of an official file was ever attempted on this storage:
+    it is new, or was last written by a version without real ridership."""
+    return conn.execute("SELECT COUNT(*) FROM mrt_fetch_log").fetchone()[0] == 0
+
+
+def first_load_pending():
+    """True when the next run downloads the official ridership files for the
+    first time (about half a minute) before the page can be shown."""
+    init_db()
+    with db() as conn:
+        return _ridership_never_tried(conn)
+
+
 def _ridership_todo(conn, now):
     """Months to download now, newest first: wanted and either not stored or
     stored with stations missing, and not asked for recently (MRT_RETRY).
@@ -706,8 +735,7 @@ def _ridership_todo(conn, now):
     have = set(_real_months(conn))
     log = {(r[0], r[1]): (_parse_stamp(r[2]), r[3]) for r in conn.execute(
         "SELECT year, month, attempted_at, result FROM mrt_fetch_log")}
-    outage_at = log.get(_OUTAGE_KEY, (None, None))[0]
-    if outage_at is not None and timedelta(0) <= now - outage_at < MRT_OUTAGE_PAUSE:
+    if mrt_pause_until(conn, now) is not None:
         return []
     todo = []
     for ym in reversed(_months(MRT_START, last_completed_month(now))):
@@ -1292,7 +1320,7 @@ def _needs_run(now=None):
     older than REFRESH_MAX_AGE (e.g. the app was off overnight)."""
     now = now or now_taipei()
     with db() as conn:
-        if any(_table_count(conn, t) == 0 for t in _TABLES):
+        if any(_table_count(conn, t) == 0 for t in _TABLES) or _ridership_never_tried(conn):
             return True
         status = read_status(conn)
     for source in LIVE_SOURCES:

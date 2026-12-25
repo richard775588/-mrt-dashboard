@@ -15,22 +15,50 @@ from contextlib import closing
 
 # Add parent path for imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from etl.pipeline import (
-    run_all, ensure_data, get_conn, get_json, read_status, source_state, now_taipei,
-    current_weather_index, mrt_state, read_mrt_notes, STATION_COORDS, HTTP_HEADERS, REAL,
-)
-from etl.ridership import RIDERSHIP_ATTRIBUTION, RIDERSHIP_PAGE
-from etl.scheduler import start_scheduler
-from etl.text import clean_text, esc
-from etl.transit import (
-    haversine, nearest_bus_stop, next_buses, month_over_month,
-    nearest_aqi_station, parse_geocode,
-    station_months, yearly_totals, yearly_growth, youbike_station_for,
-)
+# The files of the app can be replaced while the process keeps running (a
+# host applying an update).  Streamlit reloads the modules it watches, but it
+# only starts watching them after the first page run has finished, so this
+# script can meet modules that were loaded from the previous files: names are
+# missing, or old code runs next to the new page.  In that case they are
+# dropped and imported again, once.
+for _attempt in (1, 2):
+    try:
+        from etl.pipeline import (
+            run_all, ensure_data, get_conn, get_json, read_status, source_state, now_taipei,
+            current_weather_index, mrt_state, read_mrt_notes, mrt_pause_until, first_load_pending,
+            STATION_COORDS, HTTP_HEADERS, REAL,
+        )
+        from etl.ridership import RIDERSHIP_ATTRIBUTION, RIDERSHIP_PAGE
+        from etl.scheduler import start_scheduler, restart_needed, loaded_code_is_current
+        from etl.text import clean_text, esc
+        from etl.transit import (
+            haversine, nearest_bus_stop, next_buses, month_over_month,
+            nearest_aqi_station, parse_geocode,
+            station_months, yearly_totals, yearly_growth, youbike_station_for,
+        )
+        if loaded_code_is_current() or _attempt == 2:
+            break
+    except ImportError:
+        if _attempt == 2:
+            raise
+    for _name in [n for n in sys.modules if n == "etl" or n.startswith("etl.")]:
+        del sys.modules[_name]
 
 # Start background refresh scheduler. Streamlit re-runs this script on every
-# interaction; start_scheduler() is idempotent (one thread per process).
+# interaction; start_scheduler() is idempotent (one thread per process) and
+# replaces a thread that was started from earlier code.
 start_scheduler()
+# A refresh thread of an older version that cannot be told to end: it keeps
+# writing with the old code until the process is restarted.
+RESTART_NEEDED = restart_needed()
+
+
+def restart_note():
+    """Shown above the numbers and next to the ridership demo notice."""
+    if RESTART_NEEDED:
+        st.error("⚠️ 本站的程式剛更新，但舊版的背景更新程式還在執行，所以新版無法載入官方資料。"
+                 "**需要重新啟動本應用程式**，才能顯示台北捷運的官方統計；在那之前，頁面上部分數字會標示為「示範資料」。"
+                 "（管理者：請在主機的管理選單重新啟動 app。）")
 
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -252,6 +280,10 @@ with st.sidebar:
                 st.warning("部分資料更新失敗，已保留先前資料。")
             else:
                 st.success("資料更新完成！")
+            _pause = mrt_pause_until()
+            if _pause is not None:
+                st.info(f"捷運官方統計檔上次下載失敗，目前暫停下載，{_pause:%H:%M}（台北時間）之後才會再試；"
+                        "在那之前按這個按鈕不會重新下載捷運資料。")
         except Exception as _e:
             st.error(f"資料更新失敗：{type(_e).__name__}")
 
@@ -261,9 +293,13 @@ with st.sidebar:
 
 # ── Ensure data exists ────────────────────────────────────────────────────────
 try:
+    _first_load = st.empty()
+    if first_load_pending():
+        _first_load.info("⏳ 首次啟動：正在下載台北捷運的官方統計檔，大約需要半分鐘，完成後頁面會自動顯示。")
     with st.spinner("🔄 檢查資料庫..."):
         if ensure_data():
             _clear_data_caches()
+    _first_load.empty()
 
     # Load data (each loader returns the rows together with their origin)
     df_mrt, _st_mrt, _mrt_notes = load_mrt_monthly()
@@ -418,6 +454,7 @@ st.markdown("""
 """.format(" · ".join(_source_time(_s) for _s in ("youbike", "weather", "aqi", "mrt"))), unsafe_allow_html=True)
 
 st.markdown("---")
+restart_note()
 
 # ── KPI Row ───────────────────────────────────────────────────────────────────
 k1, k2, k3, k4, k5 = st.columns(5)
@@ -904,6 +941,7 @@ with tab0:
 # ─────────────────────────────────────────────────────────────────────────────
 with tab1:
     if SRC["mrt"]["kind"] == "generated":
+        restart_note()
         st.warning("本頁所有捷運進站人次數字都是程式產生的**示範用模擬資料**，不是台北捷運公司的真實統計，請勿引用。"
                    "（尚未成功下載官方統計檔；下載成功後會自動換成真實資料。）")
     else:
