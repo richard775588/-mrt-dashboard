@@ -25,7 +25,10 @@ FIXTURE_FILES = {
 
 
 FIXTURE_DAY = date(2026, 12, 25)  # the day the live answers were saved
-RIDERSHIP_FIXTURE = (2026, 11)    # tests/fixtures/ridership_202611.ods, unmodified official file
+# tests/fixtures/ridership_202611.ods: the official file for November 2026.
+# Only the two author fields in its meta.xml were emptied; the data sheets
+# (content.xml) are byte for byte the published ones (see test_ridership.py).
+RIDERSHIP_FIXTURE = (2026, 11)
 
 
 def load_fixture(name, raw=False):
@@ -112,24 +115,30 @@ def fake_api(monkeypatch):
     return calls
 
 
-@pytest.fixture
-def metro_files(monkeypatch):
-    """Serve the saved official ridership file for 2026-11; every other
-    month answers 404 like a month that is not published.  Returns the list
-    of URLs that were requested."""
+def serve_ridership(monkeypatch, files):
+    """Serve ``files`` ({(year, month): bytes}) as the monthly ridership
+    files; every other month answers 404 like a month that is not published.
+    ``files`` may be changed later.  Returns the list of requested URLs."""
     calls = []
-    url_ok = ridership.ridership_url(*RIDERSHIP_FIXTURE)
 
     def fake_get_file(url):
         calls.append(url)
-        if url == url_ok:
-            return ridership_fixture()
+        for (year, month), data in files.items():
+            if url == ridership.ridership_url(year, month):
+                return data
         response = requests.Response()
         response.status_code = 404
         raise requests.HTTPError("404 Not Found", response=response)
 
     monkeypatch.setattr(pipeline, "_get_file", fake_get_file)
     return calls
+
+
+@pytest.fixture
+def metro_files(monkeypatch):
+    """Serve the saved official ridership file for 2026-11 only.  Returns
+    the list of URLs that were requested."""
+    return serve_ridership(monkeypatch, {RIDERSHIP_FIXTURE: ridership_fixture()})
 
 
 @pytest.fixture
